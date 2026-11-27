@@ -30,6 +30,13 @@ static uint32_t napTotalMs = 0, napCount = 0, wokeAt = 0;
 // checked after plugging in, which resets the board when the port is opened
 RTC_NOINIT_ATTR static uint32_t bootCount;
 RTC_NOINIT_ATTR static uint32_t lastUpMs, lastNapMs, lastNaps, lastSleepMs;
+// What sleep mode on battery did, kept through a restart so that it can be
+// read over USB afterwards: how often the chip woke and why, how long it was
+// awake in all, and the battery gauge and the temperature at the start of the
+// last sleep and at its last wake-up. A sleep that does not last shows here:
+// many wake-ups, much time awake, or recordings started by the rocker.
+RTC_NOINIT_ATTR static uint32_t sleepWakesTimer, sleepWakesPin, sleepAwakeMs, sleepQuickRecords, sleepKnocks;
+RTC_NOINIT_ATTR static int32_t sleepStartPercent, sleepEndPercent, sleepStartTenthsC, sleepEndTenthsC;
 RTC_NOINIT_ATTR static uint32_t resetHistory[4]; // reset reasons of the boots before this one, newest first
 static uint32_t sleepTotalMs = 0; // in sleep mode, on battery
 
@@ -245,6 +252,10 @@ static Wake sleepUntilWake() {
     buttonsClickWakeup(true);
     uint32_t start = millis();
     Wake wake;
+    sleepStartPercent = batteryGaugePercent();
+    float startC = boardTemperature();
+    sleepStartTenthsC = isnan(startC) ? -9999 : (int32_t)lroundf(startC * 10);
+    uint32_t sleptMs = 0, sleepAwakeNoted = 0;
     for (;;) {
         uint32_t ms = min(msUntilSchedule(), SLEEP_RECHECK_MS);
         if (ms == 0) {
@@ -252,7 +263,18 @@ static Wake sleepUntilWake() {
             break;
         }
         esp_sleep_enable_timer_wakeup((uint64_t)ms * 1000);
+        uint32_t before = millis();
         esp_light_sleep_start();
+        sleptMs += millis() - before;
+        if (esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_TIMER) sleepWakesTimer++;
+        else sleepWakesPin++;
+        sleepAwakeMs += (millis() - start) - sleptMs - (sleepAwakeNoted);
+        sleepAwakeNoted = (millis() - start) - sleptMs;
+        sleepEndPercent = batteryGaugePercent();
+        {
+            float c = boardTemperature();
+            sleepEndTenthsC = isnan(c) ? -9999 : (int32_t)lroundf(c * 10);
+        }
         // Read at every wake-up, a minute apart at most. Before the key: a
         // hold of PWR on an empty battery gets the page that says so.
         if (batteryEmpty()) {
@@ -265,9 +287,11 @@ static Wake sleepUntilWake() {
         }
         if (buttonsClickHeld()) {
             if (quickPressHeld()) {
+                sleepQuickRecords++;
                 wake = WAKE_QUICK_RECORD;
                 break;
             }
+            sleepKnocks++;
             continue;
         }
         if (usbPowered()) {
@@ -384,6 +408,9 @@ void setup() {
     while (!Serial && millis() < 3000) delay(10);
     if (esp_reset_reason() == ESP_RST_POWERON) {
         bootCount = lastUpMs = lastNapMs = lastNaps = lastSleepMs = 0;
+        sleepWakesTimer = sleepWakesPin = sleepAwakeMs = sleepQuickRecords = sleepKnocks = 0;
+        sleepStartPercent = sleepEndPercent = -1;
+        sleepStartTenthsC = sleepEndTenthsC = -9999;
         memset(resetHistory, 0, sizeof(resetHistory));
     }
     // The earlier reasons too: opening the serial port resets the board, so
@@ -397,7 +424,14 @@ void setup() {
                       "between presses (%lu naps)\n",
                       lastUpMs / 1000, lastSleepMs / 1000, lastNapMs / 1000, lastNaps);
     }
+    if (lastSleepMs > 0) {
+        Serial.printf("[power] previous boot's sleep on battery: woke %lu times by the timer and %lu times by a key or the power chip, "
+                      "awake %lu s of it; rocker pressed while asleep: %lu knocks, %lu quick records; last sleep: gauge %ld%% -> %ld%%, board %.1f C -> %.1f C\n",
+                      sleepWakesTimer, sleepWakesPin, sleepAwakeMs / 1000, sleepKnocks, sleepQuickRecords,
+                      (long)sleepStartPercent, (long)sleepEndPercent, sleepStartTenthsC / 10.0f, sleepEndTenthsC / 10.0f);
+    }
     lastUpMs = lastNapMs = lastNaps = lastSleepMs = 0;
+    sleepWakesTimer = sleepWakesPin = sleepAwakeMs = sleepQuickRecords = sleepKnocks = 0;
     setCpuFrequencyMhz(CPU_MHZ);
 
     boardPowerInit(); // the PMIC, on the I2C bus shared with the audio codec
