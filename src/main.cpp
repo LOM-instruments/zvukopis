@@ -188,9 +188,9 @@ static void napIfIdle() {
 
 static void printPowerStats() {
     uint32_t up = millis();
-    Serial.printf("[power] up %lu s, sleep mode %lu s, light-slept %lu s in %lu naps, CPU %lu MHz, %s, battery %d%%\n",
+    Serial.printf("[power] up %lu s, sleep mode %lu s, light-slept %lu s in %lu naps, CPU %lu MHz, %s, battery %d%% shown, %d%% by the gauge, board at %.1f C\n",
                   up / 1000, sleepTotalMs / 1000, napTotalMs / 1000, napCount,
-                  getCpuFrequencyMhz(), usbPowered() ? "on USB" : "on battery", batteryPercent());
+                  getCpuFrequencyMhz(), usbPowered() ? "on USB" : "on battery", batteryPercent(), batteryGaugePercent(), boardTemperature());
 }
 
 // Light sleep keeps PSRAM powered, so moments held in memory survive it.

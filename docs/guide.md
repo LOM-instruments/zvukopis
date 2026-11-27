@@ -75,13 +75,28 @@ Zvukopis can also be used as an e-reader. Put Markdown (.md) or plain text files
 
 Headings, paragraphs, quotations, lists, italics and bold are laid out; the text is shown in plain ASCII, with typographic quotes and dashes in their plain forms. A few accented letters lose their accent, and other letters and signs outside plain English show as question marks. Files can be up to half a megabyte, and the first heading becomes the title of the book.
 
+## Your own quotes
+
+The quote on the sleep screen comes from a file that you can change, so that Zvukopis shows the words you want to be reminded of. The file is called `quotes.md` and lies in the `/doc/` folder on the card, next to your other documents. Zvukopis writes it there the first time, with the quotes by Pauline Oliveros that it comes with.
+
+1. Get to the file. Either take the card out and put it in a computer, or connect Zvukopis with the USB cable and choose *USB card reader* in Settings. Open `doc/quotes.md` in any plain text editor.
+2. Write your quotes. Every paragraph is one quote, and paragraphs are separated by an empty line. If you want a name under a quote, add a line that begins with two dashes. What follows a comma in that line is set smaller, which suits the title of a book.
+3. Save the file and eject the card. From then on Zvukopis picks one of your quotes at random each time it goes to sleep.
+
+A file with two quotes looks like this:
+
+> The first quote, as long as a few lines.  
+> -- Its author, The book it is from
+>
+> A second quote, with no name under it.
+
+Headings, and lines that begin with a `>` sign, are notes for you and are never shown. Keep to plain English letters, as in the library, and keep a quote short enough to fit the screen: about three hundred letters is the most that reads well. You can also upload a changed `quotes.md` on the web interface, where it replaces the old one. If you delete the file, Zvukopis writes the original quotes again.
+
 ## Sleep and battery
 
-To put Zvukopis to sleep, hold the Sleep button for a second. The screen shows a quote about listening by Pauline Oliveros and the device uses almost no power; it wakes the same way. It also goes to sleep by itself after five minutes without use, though never while it records or plays. A scheduled recording starts by itself even while Zvukopis sleeps, and holding the side switch in wakes it for a quick record.
+To put Zvukopis to sleep, hold the Sleep button for a second. The screen shows a quote about listening by Pauline Oliveros and the device uses almost no power; it wakes the same way. It also goes to sleep by itself after five minutes without use, though never while it records or plays. A scheduled recording starts by itself even while Zvukopis sleeps, and holding the side switch in wakes it for a quick record. The quotes are yours to change, see "Your own quotes".
 
-The quotes are yours to change. They are kept in the file `quotes.md` in the `/doc/` folder on the card, which Zvukopis writes there the first time: every paragraph in it is a quote, and a line that begins with two dashes says whose it is. Edit the file on a computer, or replace it on the web interface, and Zvukopis shows one of your quotes, chosen at random, each time it goes to sleep.
-
-The battery charges whenever the USB cable is plugged in; the lightning mark in the top line shows it. A full battery lasts for days of ordinary use. During testing, we have found that the pure recording time is at least 35 hours. When the battery is nearly empty (about 3 %), Zvukopis saves a recording that is running, says so on the screen and switches itself off. Once you plug in the USB cable, it starts again by itself and charges. A battery that has run completely empty also stops the clock. The screen then says *Clock not set* where the date and time usually are, and the clock has to be set again: with *Sync clock* in Settings, on the web interface, or with the *Set the clock* button on the project page.
+The battery charges whenever the USB cable is plugged in; the lightning mark in the top line shows it. A full battery lasts for days of ordinary use. During testing, we have found that the pure recording time is at least 35 hours. When the battery is nearly empty (about 3 %), Zvukopis saves a recording that is running, says so on the screen and switches itself off. Once you plug in the USB cable, it starts again by itself and charges. In the cold a battery's voltage drops although its charge is still there, which would make the percentage fall too early; Zvukopis measures its own temperature and holds the shown percentage steady while it is cold. Even so, a cold battery can be empty sooner than the number suggests, so keep Zvukopis in an inner pocket on a winter walk. A battery that has run completely empty also stops the clock. The screen then says *Clock not set* where the date and time usually are, and the clock has to be set again: with *Sync clock* in Settings, on the web interface, or with the *Set the clock* button on the project page.
 
 If Zvukopis ever stops responding, hold the Sleep button for ten seconds: it restarts. Nothing on the card is lost; a recording that was running keeps all but its last few seconds.
 

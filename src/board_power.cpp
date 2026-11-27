@@ -154,8 +154,8 @@ static bool i2cWrite(uint8_t address, const uint8_t *data, size_t len) {
     return Wire.endTransmission() == 0;
 }
 
-// The board's IMU and temperature/humidity sensor aren't used; both power up
-// idle rather than asleep
+// The board's IMU isn't used, and the temperature sensor is woken only for a
+// reading (boardTemperature); both power up idle rather than asleep
 void sensorsSleep() {
     const uint8_t shtc3Sleep[] = {0xB0, 0x98};
     bool sht = i2cWrite(SHTC3_ADDRESS, shtc3Sleep, sizeof(shtc3Sleep));
@@ -220,11 +220,88 @@ void powerKeyWakeup(bool enable) {
     }
 }
 
-int batteryPercent() {
+int batteryGaugePercent() {
     if (!pmuReady) return -1;
     PmuAccess access;
     if (!pmu.isBatteryConnect()) return -1;
     return pmu.getBatteryPercent();
+}
+
+// SHTC3: wake, one measurement (temperature first, no clock stretching), sleep.
+// Its answer carries a checksum; a reading that fails it is no reading.
+static const uint32_t TEMPERATURE_EVERY_MS = 60000;
+
+float boardTemperature() {
+    static float last = NAN;
+    static uint32_t readAt = 0;
+    static bool everRead = false;
+    if (everRead && millis() - readAt < TEMPERATURE_EVERY_MS) return last;
+    everRead = true;
+    readAt = millis();
+    PmuAccess access; // the same bus as the PMIC, read from several tasks
+    const uint8_t wake[] = {0x35, 0x17}, measure[] = {0x78, 0x66}, sleep[] = {0xB0, 0x98};
+    float t = NAN;
+    if (i2cWrite(SHTC3_ADDRESS, wake, sizeof(wake))) {
+        delay(1);
+        if (i2cWrite(SHTC3_ADDRESS, measure, sizeof(measure))) {
+            delay(15); // a measurement takes up to 12.1 ms
+            if (Wire.requestFrom(SHTC3_ADDRESS, (uint8_t)3) == 3) {
+                uint8_t msb = Wire.read(), lsb = Wire.read(), sum = Wire.read(), crc = 0xFF;
+                for (uint8_t byte : {msb, lsb}) {
+                    crc ^= byte;
+                    for (int bit = 0; bit < 8; bit++) crc = crc & 0x80 ? (uint8_t)((crc << 1) ^ 0x31) : (uint8_t)(crc << 1);
+                }
+                if (crc == sum) t = -45.0f + 175.0f * (float)((msb << 8) | lsb) / 65536.0f;
+            }
+        }
+        i2cWrite(SHTC3_ADDRESS, sleep, sizeof(sleep));
+    }
+    last = t;
+    return last;
+}
+
+// The reading that is shown. The gauge goes by the battery's voltage, and a
+// cold battery's voltage sags under load, so in the cold the gauge falls
+// though the charge is still there, and comes back when the battery warms.
+// What steadies it needs no curve of any particular battery: on battery and
+// below COLD_BELOW_C the shown reading may fall no faster than the device can
+// really use a battery up (MAX_DRAIN_PER_MIN, generous even for a small one
+// with Wi-Fi on). A fall faster than that is the cold, and is held back; a
+// real drain shows all the same, only not by leaps. Warm, on USB power, or
+// without a temperature, the gauge is shown as it is, and a higher reading is
+// always taken at once.
+static const float COLD_BELOW_C = 15.0f;
+static const float MAX_DRAIN_PER_MIN = 0.5f; // percent: a battery emptied in 3 h 20 min
+
+struct Steadied {
+    float shown; // < 0: nothing shown yet
+    uint32_t at; // millis of the last step
+};
+
+static int batterySteady(Steadied &s, int gauge, float temperature, bool usb, uint32_t now) {
+    if (gauge < 0) return gauge; // no battery, or no reading: nothing to steady, and the state stays
+    bool cold = !usb && !isnan(temperature) && temperature < COLD_BELOW_C;
+    if (s.shown < 0 || !cold || gauge >= s.shown) {
+        s.shown = gauge;
+    } else {
+        float floor = s.shown - MAX_DRAIN_PER_MIN * (float)(now - s.at) / 60000.0f;
+        s.shown = max((float)gauge, floor);
+    }
+    s.at = now;
+    return (int)(s.shown + 0.5f);
+}
+
+int batteryPercent() {
+    static Steadied steadied = {-1, 0};
+    static SemaphoreHandle_t own = xSemaphoreCreateMutex(); // the keys, the screen and the web page all ask
+    int gauge = batteryGaugePercent();
+    if (gauge < 0) return gauge;
+    float temperature = boardTemperature();
+    bool usb = usbPowered();
+    xSemaphoreTake(own, portMAX_DELAY);
+    int shown = batterySteady(steadied, gauge, temperature, usb, millis());
+    xSemaphoreGive(own);
+    return shown;
 }
 
 // VBUS good, not XPowersLib's isVbusIn(), which also needs the charger's

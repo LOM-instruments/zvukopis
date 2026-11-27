@@ -17,7 +17,17 @@ void sensorsSleep();
 void epdPowerOn();
 void epdPowerOff();
 
-int batteryPercent(); // 0-100, or -1 without a battery
+// 0-100, or -1 without a battery. On battery and in the cold this is the
+// gauge's reading steadied (see batterySteady in board_power.cpp): a cold
+// battery's voltage sags and the gauge, which goes by the voltage, reads low
+// though no charge is gone. batteryLow() and batteryEmpty() still go by the
+// gauge and the voltage as they are: the sag is real for the power chip.
+int batteryPercent();
+int batteryGaugePercent(); // the gauge's own reading, unsteadied
+// The board's temperature in degrees Celsius from its SHTC3 sensor, read at
+// most once a minute (the sensor sleeps in between); NAN when it gave none.
+// The sensor sits on the board, beside the battery, inside the case.
+float boardTemperature();
 bool usbPowered();
 bool boardPowerReady(); // false when the PMIC did not answer at start-up: battery, USB and the PWR key are then unknown
 // One reading: on battery, and under 3.30 V or at 3 % or less by the gauge
