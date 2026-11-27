@@ -412,6 +412,7 @@ void setup() {
 
     if (!audioInit()) Serial.println("Audio init failed");
     libraryInstallGuide(); // the card is mounted by audioInit
+    libraryInstallQuotes();
     libraryScan();
     libraryMounts = storageMounts();
     uiStart();
@@ -476,6 +477,7 @@ void loop() {
     if (storageMounts() != libraryMounts && audioState() == AUDIO_IDLE && uiCanRecord()) {
         libraryMounts = storageMounts();
         libraryInstallGuide();
+        libraryInstallQuotes();
         libraryScan();
     }
     if (batteryRanOut()) {

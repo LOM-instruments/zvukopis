@@ -208,7 +208,10 @@ static volatile bool sleepRequested = false;
 static volatile uint32_t lastActivity = 0; // last button press, or recording/playback still running
 static volatile bool sleeping = false;    // what the screen should show
 static volatile bool panelAsleep = false; // what the display task has done
-static volatile int quoteIndex = 0;
+// The sleep screen's quote: from /doc/quotes.md when the card has one with a
+// quote in it, or else one of the built-in ones; chosen on the way to sleep
+static char sleepQuote[800], sleepQuoteSource[100];
+static volatile int quoteIndex = 0; // counts the choices, so that the view changes with each
 // Light sleep between presses: the main loop asks the display task to look at
 // the screen once more (napAsk, a running number) and the display task answers
 // with that number (napAck) from a pass that began after the request and found
@@ -1019,8 +1022,12 @@ static const char *mainNotice(const ViewState &v) {
 
 // "27 Oct  18:23" in the status font
 static void formatDateTime(char *buf, size_t len, const ViewState &v) {
-    buf[0] = 0;
-    if (v.clockMinute < 0) return;
+    // Without a time (a new device, or the battery was empty or taken out) the
+    // place of the date says so: it is the reminder to set the clock again
+    if (v.clockMinute < 0) {
+        snprintf(buf, len, "Clock not set");
+        return;
+    }
     char date[16], hhmm[8];
     time_t now = (time_t)v.clockMinute * 60;
     formatLocal(date, sizeof(date), "%e %b", now);
@@ -2710,7 +2717,7 @@ static void drawSleepScreen(const ViewState &v) {
         formatLocal(since, sizeof(since), "%H:%M", (time_t)v.clockMinute * 60);
         snprintf(buf, sizeof(buf), "Asleep since %s", since);
     } else {
-        snprintf(buf, sizeof(buf), "Asleep");
+        snprintf(buf, sizeof(buf), "Asleep, clock not set");
     }
     drawText(MARGIN, SECOND_BASELINE, &Text22, buf, INK);
     if (v.nextScheduleMinute >= 0) {
@@ -2740,7 +2747,7 @@ static void drawSleepScreen(const ViewState &v) {
     }
 
     // "Pauline Oliveros, Deep Listening" -> author, then the work below
-    const Quote &quote = QUOTES[v.quote % QUOTE_COUNT];
+    struct { const char *text, *source; } quote = {sleepQuote, sleepQuoteSource};
     char author[64];
     strlcpy(author, quote.source, sizeof(author));
     char *comma = strchr(author, ',');
@@ -2769,6 +2776,7 @@ static void drawSleepScreen(const ViewState &v) {
     y += drawQuoteMark(MARGIN, y) + 14;
     y = drawWrapped(MARGIN, y + size->lineHeight - 12, width, size->lineHeight, size->font, quote.text, true, false);
     y += 22 - size->lineHeight + 12;
+    if (!author[0]) return; // a quote of the owner's without a name under it
     canvas->fillRect(MARGIN, y, 40, 2, INK);
     drawText(MARGIN, y + 30, &Bold22, author, INK);
     if (work) drawText(MARGIN, y + 56, &Text17, work, INK);
@@ -4103,7 +4111,16 @@ void uiShowBatteryEmpty() {
 }
 
 void uiShowSleepScreen(bool on) {
-    if (on) quoteIndex = esp_random() % QUOTE_COUNT;
+    if (on) {
+        bool own = libraryPickQuote(sleepQuote, sizeof(sleepQuote), sleepQuoteSource, sizeof(sleepQuoteSource));
+        Serial.printf("[sleep] quote from %s\n", own ? "quotes.md" : "the built-in ones");
+        if (!own) {
+            const Quote &q = QUOTES[esp_random() % QUOTE_COUNT];
+            strlcpy(sleepQuote, q.text, sizeof(sleepQuote));
+            strlcpy(sleepQuoteSource, q.source, sizeof(sleepQuoteSource));
+        }
+        quoteIndex = quoteIndex + 1;
+    }
     // Sleep began with the request, when there was one since the last wake-up
     if (on && (int32_t)(sleepBeganAt - wokeUpAt) <= 0) sleepBeganAt = millis();
     if (batteryEmptyPage) {

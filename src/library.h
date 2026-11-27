@@ -24,6 +24,14 @@ struct Document {
 // of this firmware. Nothing else in /doc is touched. Call after the card is
 // mounted, before libraryScan().
 void libraryInstallGuide();
+// The quotes of the sleep screen are a document too, /doc/quotes.md, for the
+// owner to change. Written from the built-in ones (quotes.h) when the card
+// has none; one that is there is never touched.
+void libraryInstallQuotes();
+// One quote of that file at random, in the fonts' ASCII. False without a
+// card, without the file or without a quote in it: the caller then takes a
+// built-in one.
+bool libraryPickQuote(char *quote, size_t quoteLen, char *source, size_t sourceLen);
 bool libraryIsGuide(const char *fileName); // the firmware's own: it is not deleted or written over
 
 void libraryScan(); // reads /doc (call after the card is mounted, and after uploads)

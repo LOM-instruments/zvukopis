@@ -4,6 +4,7 @@
 #include <Preferences.h>
 #include <SD_MMC.h>
 
+#include "quotes.h"
 #include "guide_text.h" // GUIDE_TEXT, GUIDE_LENGTH: docs/guide.md as built in by scripts/embed_guide.py
 #include "storage.h"
 
@@ -94,6 +95,108 @@ void libraryInstallGuide() {
     } else {
         Serial.printf("[library] the card has this firmware's user guide (checked in %lu ms)\n", millis() - t0);
     }
+}
+
+static size_t toAscii(char *s, size_t n);
+
+// --- The quotes of the sleep screen ---
+// quotes.md: a quote is a paragraph, and a line in it that begins with two
+// dashes says whose it is. Headings and lines that begin with ">" are notes
+// for the reader of the file and are passed over.
+static const char *QUOTES_FILE = "quotes.md";
+static const size_t MAX_QUOTES_BYTES = 64 * 1024;
+
+void libraryInstallQuotes() {
+    if (!storageAvailable()) return;
+    char path[64];
+    docPath(path, sizeof(path), QUOTES_FILE);
+    if (SD_MMC.exists(path)) return; // the owner's, whatever it holds
+    if (!SD_MMC.exists(DOC_DIR)) SD_MMC.mkdir(DOC_DIR);
+    File f = SD_MMC.open(path, FILE_WRITE);
+    if (!f) {
+        Serial.println("[library] quotes.md could not be written to the card");
+        return;
+    }
+    f.print("# Quotes for the sleep screen\n\n"
+            "> Zvukopis shows one of these quotes, chosen at random, each time it goes to sleep.\n"
+            "> This file is yours to change: every paragraph is a quote, and a line that begins\n"
+            "> with two dashes says whose it is. Headings and lines like these, which begin\n"
+            "> with a \">\", are not shown. If you delete the file, Zvukopis writes it again as it was.\n");
+    for (const Quote &q : QUOTES) {
+        f.print("\n");
+        f.print(q.text);
+        f.print("\n-- ");
+        f.print(q.source);
+        f.print("\n");
+    }
+    f.close();
+    Serial.printf("[library] quotes.md written to %s (%d quotes)\n", path, QUOTE_COUNT);
+}
+
+// Goes through the paragraphs of the text. With `want` < 0 it only counts the
+// quotes; otherwise it copies quote number `want` out.
+static int quotesWalk(char *s, size_t n, int want, char *quote, size_t quoteLen, char *source, size_t sourceLen) {
+    int count = 0;
+    size_t at = 0;
+    while (at < n) {
+        // One paragraph: lines up to an empty one
+        size_t q = 0, src = 0;
+        bool note = false, any = false, first = true;
+        bool take = count == want;
+        if (take) quote[0] = source[0] = 0;
+        while (at < n) {
+            size_t end = at;
+            while (end < n && s[end] != '\n') end++;
+            size_t a = at, b = end;
+            while (a < b && (s[a] == ' ' || s[a] == '\t')) a++;
+            while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t')) b--;
+            at = end < n ? end + 1 : n;
+            if (a == b) break; // the empty line that ends the paragraph
+            if (first && (s[a] == '#' || s[a] == '>')) note = true;
+            first = false;
+            if (note) continue;
+            if (b - a >= 2 && s[a] == '-' && s[a + 1] == '-') {
+                a += 2;
+                while (a < b && (s[a] == '-' || s[a] == ' ')) a++;
+                if (take) {
+                    for (; a < b && src + 1 < sourceLen; a++) source[src++] = s[a];
+                    source[src] = 0;
+                }
+            } else {
+                any = true;
+                if (take) {
+                    if (q > 0 && q + 1 < quoteLen) quote[q++] = ' ';
+                    for (; a < b && q + 1 < quoteLen; a++) quote[q++] = s[a];
+                    quote[q] = 0;
+                }
+            }
+        }
+        if (!note && any) {
+            if (take) return count;
+            count++;
+        }
+    }
+    return want < 0 ? count : -1;
+}
+
+bool libraryPickQuote(char *quote, size_t quoteLen, char *source, size_t sourceLen) {
+    if (!storageAvailable() || quoteLen < 2 || sourceLen < 1) return false;
+    char path[64];
+    docPath(path, sizeof(path), QUOTES_FILE);
+    File f = SD_MMC.open(path, FILE_READ);
+    if (!f) return false;
+    size_t size = f.size();
+    char *s = size > 0 && size <= MAX_QUOTES_BYTES ? (char *)ps_malloc(size + 1) : nullptr;
+    size_t n = s ? f.read((uint8_t *)s, size) : 0;
+    f.close();
+    bool ok = false;
+    if (s && n > 0) {
+        n = toAscii(s, n);
+        int count = quotesWalk(s, n, -1, nullptr, 0, nullptr, 0);
+        if (count > 0) ok = quotesWalk(s, n, esp_random() % count, quote, quoteLen, source, sourceLen) >= 0 && quote[0];
+    }
+    free(s);
+    return ok;
 }
 
 void libraryScan() {
