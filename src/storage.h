@@ -52,6 +52,26 @@ bool storageUpdateMoment(Moment &moment);
 void storageMomentFileName(const Moment &moment, char *buf, size_t len);
 File storageOpenMoment(const Moment &moment);   // positioned at the first sample
 
+// Normalizing a moment's file: its samples scaled so that the loudest one
+// sits at `targetPeak`. The scaled sound goes into a second file next to the
+// first ("name.wav.new"), which takes the first one's place only when it is
+// whole: a power cut or a pulled card at any point leaves a good file, the old
+// one or the new one. It is done in steps of a few milliseconds, so that the
+// audio task can serve a request in between. The card needs room for the
+// second file. `knownPeak` is the loudest sample if the caller knows it; with
+// 0 the file is read through once first to find it.
+// The sound is raised by `maxBoost` times at most, and then ends under the target.
+bool storageNormalizeBegin(const Moment &moment, int knownPeak, int targetPeak, float maxBoost);
+int storageNormalizeStep(); // 1: more to do, 0: all of it is done, -1: failed (and given up: nothing to abort)
+// After a step said 0: puts the new file in place and sets the moment's
+// playback gain; `peak` is what the loudest sample was. False when it could
+// not be done; the old file is then still the moment's. A file that was
+// already at the target, or holds silence only, is left as it is (true).
+// Either way the moment is marked as normalized, in its file too.
+bool storageNormalizeFinish(Moment &moment, int &peak);
+void storageNormalizeAbort(); // lets go of both files and removes the unfinished one
+float storageNormalizeProgress(); // 0..1 of the one in hand
+
 // The WAV header a moment's file starts with (WAV_HEADER_BYTES); for sending
 // moments held in memory as files
 size_t storageWavHeader(const Moment &moment, uint8_t *buf);

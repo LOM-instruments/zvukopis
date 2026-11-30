@@ -358,6 +358,12 @@ void boardPowerOff() {
     }
 }
 
+int batteryMillivolts() {
+    if (!pmuReady) return 0;
+    PmuAccess access;
+    return pmu.getBattVoltage();
+}
+
 void epdPowerOn() {
     if (!pmuReady) return;
     {

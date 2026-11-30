@@ -12,11 +12,17 @@
 #include "clock.h"
 #include "config.h"
 #include "library.h"
+#include "motion.h"
 #include "networks.h"
 #include "storage.h"
 #include "transfer.h"
 #include "ui.h"
 #include "usbport.h"
+#ifdef SLEEP_EXPERIMENT
+#include <WiFi.h>
+#include <driver/rtc_io.h>
+#include <SD_MMC.h>
+#endif
 
 // How often the chip checks the PWR key while "asleep" on USB power
 static const uint32_t USB_POLL_MS = 50;
@@ -37,6 +43,110 @@ RTC_NOINIT_ATTR static uint32_t lastUpMs, lastNapMs, lastNaps, lastSleepMs;
 // many wake-ups, much time awake, or recordings started by the rocker.
 RTC_NOINIT_ATTR static uint32_t sleepWakesTimer, sleepWakesPin, sleepAwakeMs, sleepQuickRecords, sleepKnocks;
 RTC_NOINIT_ATTR static int32_t sleepStartPercent, sleepEndPercent, sleepStartTenthsC, sleepEndTenthsC;
+#ifdef SLEEP_EXPERIMENT
+// A test build only (-DSLEEP_EXPERIMENT=minutes per stage): the sleep on
+// battery goes through stages and the battery's voltage is noted along the
+// way, to see where the current goes.
+// Stage 0: as the firmware sleeps now. 1: the e-paper's rail off. 2: the
+// chip's core powered down in light sleep. 3: the chip's deep sleep, which
+// lasts until the rocker is pressed or USB power is found (looked for every
+// 20 minutes); the firmware restarts after it.
+struct SleepSample {
+    uint16_t minute, millivolts;
+    int16_t tenthsC;
+    uint8_t stage, percent;
+};
+static const int SLEEP_SAMPLES_MAX = 300;
+static const uint32_t DEEP_MAGIC = 0x5A76D33B;
+static const uint32_t DEEP_STEP_MIN = 20;
+RTC_NOINIT_ATTR static SleepSample sleepSamples[SLEEP_SAMPLES_MAX];
+RTC_NOINIT_ATTR static uint32_t sleepSampleCount, sleepRestoreMs, sleepDeep, sleepDeepMinute, sleepWifiMode, sleepTrace;
+// -DSLEEP_EXPERIMENT_FIRST=2 starts at that stage instead of at 0
+#ifndef SLEEP_EXPERIMENT_FIRST
+#define SLEEP_EXPERIMENT_FIRST 0
+#endif
+// Every wake-up of the sleep, for the question whether the timer still wakes
+// the chip with its core powered down: when it came by the clock (seconds
+// since the sleep began), when by the chip's own count of milliseconds, what
+// caused it and in which stage
+struct SleepWake {
+    uint32_t clockSeconds, upSeconds;
+    int32_t chipSeconds; // by the RTC chip, which has its own crystal: the two above both come from the processor's clock
+    uint8_t cause, stage;
+};
+static const int SLEEP_WAKES_MAX = 150; // every tenth one by the timer and each one by a pin: the memory that survives a restart is 8 KB
+RTC_NOINIT_ATTR static SleepWake sleepWakes[SLEEP_WAKES_MAX];
+RTC_NOINIT_ATTR static uint32_t sleepWakeCount;
+
+static void sleepStageApply(int stage) {
+    static int applied = 0;
+    if (stage == applied) return;
+    if (applied == 1) { // the panel's rail and its lines back; it is reset and set up by the refresh that wakes it
+        epdPowerOn();
+        digitalWrite(EPD_CS_PIN, HIGH);
+        digitalWrite(EPD_RST_PIN, HIGH);
+    }
+    if (applied == 2) {
+        esp_sleep_pd_config(ESP_PD_DOMAIN_CPU, ESP_PD_OPTION_ON);
+        esp_sleep_cpu_pd_low_init(false);
+    }
+    if (stage == 1) { // lines low first, so that none of them feeds the panel once its rail is off
+        digitalWrite(EPD_CS_PIN, LOW);
+        digitalWrite(EPD_RST_PIN, LOW);
+        digitalWrite(EPD_DC_PIN, LOW);
+        epdPowerOff();
+    }
+    if (stage == 2) {
+        esp_err_t err = esp_sleep_cpu_pd_low_init(true);
+        if (err == ESP_OK) err = esp_sleep_pd_config(ESP_PD_DOMAIN_CPU, ESP_PD_OPTION_OFF);
+        if (err != ESP_OK) Serial.printf("[experiment] core power-down refused (0x%x)\n", err);
+    }
+    applied = stage;
+}
+
+static void sleepSampleNote(uint32_t minute, int stage) {
+    if (sleepSampleCount >= (uint32_t)SLEEP_SAMPLES_MAX) return;
+    float c = boardTemperature();
+    sleepSamples[sleepSampleCount++] = {(uint16_t)minute, (uint16_t)batteryMillivolts(),
+                                        (int16_t)(isnan(c) ? -9999 : lroundf(c * 10)), (uint8_t)stage,
+                                        (uint8_t)max(0, batteryGaugePercent())};
+}
+
+// Does not return. The rocker pressed in ends it (a restart); so does the
+// timer, for a look at the battery and for USB power.
+static void sleepDeepStart(uint32_t seconds = DEEP_STEP_MIN * 60) {
+    sleepDeep = DEEP_MAGIC;
+    pinMode(39 /* the speaker amplifier's enable, as in audio.cpp */, OUTPUT);
+    digitalWrite(39 /* the speaker amplifier's enable, as in audio.cpp */, LOW);
+    gpio_hold_en((gpio_num_t)39 /* the speaker amplifier's enable, as in audio.cpp */); // the speaker's amplifier stays off
+    gpio_deep_sleep_hold_en();
+    rtc_gpio_pullup_en(GPIO_NUM_5);
+    rtc_gpio_pulldown_dis(GPIO_NUM_5);
+    esp_sleep_enable_ext0_wakeup(GPIO_NUM_5, 0); // the rocker pressed in
+    esp_sleep_enable_timer_wakeup((uint64_t)seconds * 1000000);
+    esp_deep_sleep_start();
+}
+
+// At start-up, before anything is drawn: back from a deep sleep's timer the
+// battery is noted and the sleep goes on. Anything else ends the stage.
+static void sleepDeepAtBoot() {
+    if (sleepDeep != DEEP_MAGIC) {
+        sleepDeep = 0;
+        return;
+    }
+    sleepDeep = 0;
+    if (esp_reset_reason() != ESP_RST_DEEPSLEEP) return;
+    gpio_hold_dis((gpio_num_t)39 /* the speaker amplifier's enable, as in audio.cpp */);
+    gpio_deep_sleep_hold_dis();
+    rtc_gpio_deinit(GPIO_NUM_5);
+    if (esp_sleep_get_wakeup_cause() != ESP_SLEEP_WAKEUP_TIMER) return;
+    boardPowerInit();
+    sleepDeepMinute += DEEP_STEP_MIN;
+    sleepSampleNote(sleepDeepMinute, 3);
+    if (usbPowered() || batteryLow() || sleepSampleCount >= (uint32_t)SLEEP_SAMPLES_MAX) ESP.restart(); // a clean start
+    sleepDeepStart();
+}
+#endif
 RTC_NOINIT_ATTR static uint32_t resetHistory[4]; // reset reasons of the boots before this one, newest first
 static uint32_t sleepTotalMs = 0; // in sleep mode, on battery
 
@@ -256,6 +366,16 @@ static Wake sleepUntilWake() {
     float startC = boardTemperature();
     sleepStartTenthsC = isnan(startC) ? -9999 : (int32_t)lroundf(startC * 10);
     uint32_t sleptMs = 0, sleepAwakeNoted = 0;
+#ifdef SLEEP_EXPERIMENT
+    int stage = 0;
+    uint32_t sampledMinute = 0;
+    time_t startClock = time(nullptr), startChip = 0;
+    bool chipRead = clockChipTime(startChip);
+    sleepWakeCount = 0;
+    sleepSampleCount = 0;
+    sleepWifiMode = (uint32_t)WiFi.getMode();
+    sleepSampleNote(0, 0);
+#endif
     for (;;) {
         uint32_t ms = min(msUntilSchedule(), SLEEP_RECHECK_MS);
         if (ms == 0) {
@@ -277,6 +397,40 @@ static Wake sleepUntilWake() {
         }
         // Read at every wake-up, a minute apart at most. Before the key: a
         // hold of PWR on an empty battery gets the page that says so.
+#ifdef SLEEP_EXPERIMENT
+        static uint32_t wakeIndex = 0;
+        if (sleepWakeCount < (uint32_t)SLEEP_WAKES_MAX && (esp_sleep_get_wakeup_cause() != ESP_SLEEP_WAKEUP_TIMER || wakeIndex++ % 10 == 0)) {
+            time_t chip = 0;
+            int32_t byChip = chipRead && clockChipTime(chip) ? (int32_t)(chip - startChip) : -1;
+            sleepWakes[sleepWakeCount++] = {(uint32_t)(time(nullptr) - startClock), (millis() - start) / 1000, byChip,
+                                            (uint8_t)esp_sleep_get_wakeup_cause(), (uint8_t)stage};
+        }
+        if (!powerKeyPending() && !buttonsClickHeld() && !usbPowered() && msUntilSchedule() > 60000) {
+            uint32_t minute = (millis() - start) / 60000;
+#ifdef SLEEP_EXPERIMENT_ALTERNATE
+            // The sleep as it is and the one with the core powered down, turn
+            // about, so many minutes each: the two are then compared at the
+            // same charge and in the same room, hour against hour
+            int now = (minute / (SLEEP_EXPERIMENT_ALTERNATE)) % 2 ? 2 : 0;
+#else
+            int now = min(3, SLEEP_EXPERIMENT_FIRST + (int)(minute / (SLEEP_EXPERIMENT)));
+#endif
+            if (minute >= sampledMinute + 10) {
+                sampledMinute = minute;
+                sleepSampleNote(minute, stage); // the stage that these ten minutes were spent in
+            }
+            if (now != stage) {
+                stage = now;
+                sleepStageApply(stage == 3 ? 0 : stage);
+                if (stage == 3) {
+                    sleepSampleNote(minute, 3);
+                    sleepDeepMinute = minute;
+                    SD_MMC.end();
+                    sleepDeepStart();
+                }
+            }
+        }
+#endif
         if (batteryEmpty()) {
             wake = WAKE_BATTERY_EMPTY;
             break;
@@ -299,6 +453,14 @@ static Wake sleepUntilWake() {
             break;
         }
     }
+#ifdef SLEEP_EXPERIMENT
+    {
+        uint32_t t = millis();
+        sleepSampleNote((millis() - start) / 60000, stage);
+        sleepStageApply(0); // everything back before the screen is drawn or anything records
+        sleepRestoreMs = millis() - t;
+    }
+#endif
     esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_TIMER);
     buttonsClickWakeup(false);
     powerKeyWakeup(false);
@@ -329,6 +491,10 @@ static bool recordWhileAsleep() {
         }
         delay(20);
     }
+    // The recording just made may be waiting to be normalized, or in the
+    // middle of it. That is put off until the device is woken: light sleep
+    // must not fall into the middle of a write to the card
+    audioSuspend();
     uint32_t start = millis();
     while (!audioAsleep() && millis() - start < 5000) delay(50); // light sleep needs the codec off
     return woken;
@@ -371,12 +537,38 @@ static void goToSleep() {
         Serial.printf("[sleep] quick record: screen in %lu ms, recording\n", millis() - start);
     }
     Serial.println("[sleep] woke up");
+    audioResume();
     uiShowSleepScreen(false);
     buttonsPause(false); // the rocker still held from the wake-up press is not a click
     clockPauseSync(false);
 }
 
 // Debug: newest moment's raw samples as base64, for analysis on a computer
+// The loudest sample that is really in a moment's file (serial 'k' and a place
+// in the list, 0 the newest): what the header says about it is not asked
+static void printFilePeak(int index) {
+    Moment moment;
+    if (!momentGet(index, moment) || moment.samples) {
+        Serial.println("[peak] no such moment on the card");
+        return;
+    }
+    File f = storageOpenMoment(moment);
+    static int16_t block[2048];
+    int peak = 0;
+    size_t seen = 0;
+    uint32_t start = millis();
+    while (f && seen < moment.length) {
+        size_t n = f.read((uint8_t *)block, min(sizeof(block), (moment.length - seen) * 2)) / 2;
+        if (n == 0) break;
+        for (size_t i = 0; i < n; i++) peak = max(peak, abs((int)block[i]));
+        seen += n;
+    }
+    if (f) f.close();
+    Serial.printf("[peak] Moment %d (%s/%s): %u of %u samples read in %lu ms, peak %d (%.2f dBFS), playback gain %.3fx\n", moment.number,
+                  moment.folder, moment.fileName, (unsigned)seen, (unsigned)moment.length, millis() - start, peak,
+                  peak ? 20 * log10f(peak / 32768.0f) : -99.0f, moment.gain);
+}
+
 static void dumpNewestMoment() {
     Moment moment;
     if (!momentGet(0, moment) || !moment.samples) {
@@ -400,6 +592,9 @@ void setup() {
     // Before the wait for the serial monitor below: the PMIC may already be
     // counting the seconds of a PWR key held down by another firmware's alarm
     powerKeyRelease();
+#ifdef SLEEP_EXPERIMENT
+    sleepDeepAtBoot();
+#endif
     // Larger USB serial buffer so screenshot dumps arrive intact
     usbPortRestoreAtBoot(); // the console, even after a crash in a USB mode
     Serial.setTxBufferSize(4096);
@@ -430,6 +625,25 @@ void setup() {
                       sleepWakesTimer, sleepWakesPin, sleepAwakeMs / 1000, sleepKnocks, sleepQuickRecords,
                       (long)sleepStartPercent, (long)sleepEndPercent, sleepStartTenthsC / 10.0f, sleepEndTenthsC / 10.0f);
     }
+#ifdef SLEEP_EXPERIMENT
+    if (esp_reset_reason() == ESP_RST_POWERON || sleepSampleCount > (uint32_t)SLEEP_SAMPLES_MAX) sleepSampleCount = 0;
+    Serial.printf("[experiment] bench trace 0x%lx\n", sleepTrace);
+    if (sleepSampleCount) {
+        Serial.printf("[experiment] %lu samples, %d min per stage, Wi-Fi mode %lu at the start, back from a stage in %lu ms\n",
+                      sleepSampleCount, (int)(SLEEP_EXPERIMENT), sleepWifiMode, sleepRestoreMs);
+        if (sleepWakeCount <= (uint32_t)SLEEP_WAKES_MAX) {
+            Serial.printf("[experiment] %lu wake-ups: seconds by the system clock, by the processor's count, by the RTC chip, cause (4 timer, 7 a pin), stage\n", sleepWakeCount);
+            for (uint32_t i = 0; i < sleepWakeCount; i++) {
+                Serial.printf("[experiment] wake %lu,%lu,%ld,%u,%u\n", sleepWakes[i].clockSeconds, sleepWakes[i].upSeconds, (long)sleepWakes[i].chipSeconds, sleepWakes[i].cause, sleepWakes[i].stage);
+            }
+        }
+        Serial.println("[experiment] minute,stage,mV,percent,C");
+        for (uint32_t i = 0; i < sleepSampleCount; i++) {
+            const SleepSample &x = sleepSamples[i];
+            Serial.printf("[experiment] %u,%u,%u,%u,%.1f\n", x.minute, x.stage, x.millivolts, x.percent, x.tenthsC / 10.0f);
+        }
+    }
+#endif
     lastUpMs = lastNapMs = lastNaps = lastSleepMs = 0;
     sleepWakesTimer = sleepWakesPin = sleepAwakeMs = sleepQuickRecords = sleepKnocks = 0;
     setCpuFrequencyMhz(CPU_MHZ);
@@ -444,6 +658,7 @@ void setup() {
     clockInit(); // before audio, so moments get start times
     configInit();
 
+    motionInit(); // before audio, whose playback wakes the sensor
     if (!audioInit()) Serial.println("Audio init failed");
     libraryInstallGuide(); // the card is mounted by audioInit
     libraryInstallQuotes();
@@ -462,7 +677,15 @@ void loop() {
         case 'u': buttonsInject(BTN_UP); break;
         case 'd': buttonsInject(BTN_DOWN); break;
         case 'U': buttonsInject(BTN_UP_RELEASE); break;
-        case 'm': buttonsInject(BTN_MENU); break;
+        case 'm': // a click
+            buttonsInject(BTN_MENU);
+            buttonsInject(BTN_MENU_RELEASE);
+            break;
+        case 'M': buttonsInject(BTN_MENU); break;         // held: the tilt control, while a moment plays
+        case 'n': buttonsInject(BTN_MENU_RELEASE); break; // and let go
+        case 'i': motionPrint(); break;
+        case 'I': motionRun(true); break;  // the sensor awake without a moment playing, for looking at it
+        case 'J': motionRun(false); break; // and asleep again
         case 'D': buttonsInject(BTN_DOWN_RELEASE); break;
         case 'c': buttonsInject(BTN_CLICK); break;
         case 'l': buttonsInject(BTN_LONG_CLICK); break;
@@ -474,6 +697,15 @@ void loop() {
         case 's': uiRequestScreenshot(); break;
         case 'p': buttonsInject(BTN_POWER); break;
         case 'a': dumpNewestMoment(); break;
+        case 'k': printFilePeak(Serial.parseInt()); break; // k0 the newest, k1 the one before
+#if defined(SLEEP_EXPERIMENT) || defined(SERIAL_TEST_COMMANDS)
+        case 'e': { // test builds only. e<number>: deletes the moment with that number, as its menu would
+            int number = Serial.parseInt();
+            Serial.printf("[serial] deleting Moment %d\n", number);
+            if (number > 0) audioDeleteNumber(number);
+            break;
+        }
+#endif
         case 'f': storageListFiles(); break;
         case 'T':
             if (!clockSet((time_t)Serial.parseInt())) Serial.println("[clock] bad time");
@@ -489,6 +721,30 @@ void loop() {
             break;
         }
         case 'P': printPowerStats(); break;
+#ifdef SLEEP_EXPERIMENT
+        case 'x': // stages 1 and 2, each with a three-second light sleep, here on the bench (drops USB)
+            sleepTrace = 0x100;
+            for (int stage = 2; stage >= 1; stage--) {
+                sleepStageApply(stage);
+                sleepTrace = 0x100 + stage * 16 + 1; // applied
+                nap(3000);
+                sleepTrace = 0x100 + stage * 16 + 2; // woke
+                sleepStageApply(0);
+                sleepTrace = 0x100 + stage * 16 + 3; // put back
+                usbReconnect();
+                delay(1500);
+                Serial.printf("[experiment] back from stage %d, %d mV\n", stage, batteryMillivolts());
+            }
+            break;
+        case 'X': // the deep sleep, for one step of ten seconds
+            Serial.println("[experiment] deep sleep, ten seconds or the rocker");
+            Serial.flush();
+            sleepSampleCount = 0;
+            sleepDeepMinute = 0;
+            SD_MMC.end();
+            sleepDeepStart(10);
+            break;
+#endif
         case 'z':
             Serial.println("[power] light sleep for 3 s, then USB reconnect");
             Serial.flush();

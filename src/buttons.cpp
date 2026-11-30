@@ -75,7 +75,8 @@ static void buttonTask(void *) {
         if (upChange) buttonsInject(upChange == 1 ? BTN_UP : BTN_UP_RELEASE);
         if (downChange) buttonsInject(downChange == 1 ? BTN_DOWN : BTN_DOWN_RELEASE);
         int clickChange = updateKey(click);
-        if (updateKey(boot) == 1) buttonsInject(BTN_MENU);
+        int bootChange = updateKey(boot);
+        if (bootChange) buttonsInject(bootChange == 1 ? BTN_MENU : BTN_MENU_RELEASE);
         uint32_t now = millis();
 
         if (click.down && !click.held && now - click.pressedAt >= LONG_PRESS_MS) {

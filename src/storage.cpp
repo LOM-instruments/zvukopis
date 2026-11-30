@@ -9,6 +9,8 @@
 #include <diskio_impl.h>
 #include <diskio_sdmmc.h>
 #include <ff.h>
+#include <fcntl.h>
+#include <unistd.h>
 
 // Same wiring as Waveshare's SD examples
 static const int SD_CLK_PIN = 16;
@@ -21,6 +23,9 @@ static const int SD_D3_PIN = 18;
 static const char *MOUNT_POINT = "/sdcard";
 static const char *MOMENT_DIR = "/moments";
 static const uint32_t MOMENT_CHUNK_VERSION = 2;
+// A flag in the chunk's version field, which nothing reads as a number: the
+// chunk has no byte left, and the header's size is fixed
+static const uint32_t CHUNK_NORMALIZED = 0x10000;
 
 static bool mounted = false;
 static bool cardLent = false; // handed out for raw access (the USB card reader), until the restart that ends it
@@ -260,7 +265,7 @@ size_t storageWavHeader(const Moment &moment, uint8_t *buf) {
     memcpy(p, &bext, sizeof(bext));
     p += sizeof(bext);
 
-    MomentChunk extra = {MOMENT_CHUNK_VERSION, moment.number, moment.recordedAt, moment.gain};
+    MomentChunk extra = {MOMENT_CHUNK_VERSION | (moment.normalized ? CHUNK_NORMALIZED : 0), moment.number, moment.recordedAt, moment.gain};
     memcpy(extra.waveform, moment.waveform, WAVEFORM_BINS);
     extra.tag = moment.tag;
     extra.startMs = moment.startMs;
@@ -545,6 +550,7 @@ static HeaderKind readMomentHeader(File &f, Moment &moment) {
             MomentChunk extra;
             f.read((uint8_t *)&extra, sizeof(extra));
             moment.number = extra.number;
+            moment.normalized = (extra.version & CHUNK_NORMALIZED) != 0;
             moment.recordedAt = extra.recordedAt;
             moment.gain = extra.gain;
             memcpy(moment.waveform, extra.waveform, WAVEFORM_BINS);
@@ -653,9 +659,12 @@ static bool loadMoment(File &f, const char *folder, Moment &moment) {
 
 // The moment files in one folder ("" for /moments itself, from before the day
 // folders). Once `out` is full, the files left over are only counted, into `unlisted`.
+static void recoverNormalized(const char *folderPath);
+
 static int loadFolder(const char *folder, Moment *out, int max, int &unlisted) {
     char path[32];
     snprintf(path, sizeof(path), folder[0] ? "%s/%s" : "%s%s", MOMENT_DIR, folder);
+    recoverNormalized(path);
     File dir = SD_MMC.open(path);
     if (!dir) return 0;
     int count = 0;
@@ -752,10 +761,7 @@ static void renameToMatch(Moment &moment) {
     strlcpy(moment.fileName, renamed.fileName, sizeof(moment.fileName));
 }
 
-bool storageUpdateMoment(Moment &moment) {
-    if (!mounted) return false;
-    char path[96];
-    momentPath(path, sizeof(path), moment);
+static bool updateChunk(const char *path, const Moment &moment) {
     File f = SD_MMC.open(path, "r+");
     if (!f) return false;
     bool ok = forEachChunk(f, [&](const char *id, uint32_t size, uint32_t payload) {
@@ -765,16 +771,228 @@ bool storageUpdateMoment(Moment &moment) {
         MomentChunk extra;
         if (f.read((uint8_t *)&extra, sizeof(extra)) != sizeof(extra)) return false;
         extra.number = moment.number;
+        if (moment.normalized) extra.version |= CHUNK_NORMALIZED;
         extra.gain = moment.gain;
         memcpy(extra.waveform, moment.waveform, WAVEFORM_BINS);
         extra.tag = moment.tag;
         return f.seek(payload) && f.write((const uint8_t *)&extra, sizeof(extra)) == sizeof(extra);
     });
     f.close();
-    if (!ok) return false;
+    return ok;
+}
+
+bool storageUpdateMoment(Moment &moment) {
+    if (!mounted) return false;
+    char path[96];
+    momentPath(path, sizeof(path), moment);
+    if (!updateChunk(path, moment)) return false;
 
     renameToMatch(moment); // the name carries the tag, so it changes with it; if it can't, the tag is in the file anyway
     return true;
+}
+
+// --- Normalizing ---
+
+static const char *const NEW_SUFFIX = ".new";
+// Bytes a step. The block is taken from internal memory while the work lasts:
+// the card driver moves many sectors at once only into memory of that kind,
+// and one sector at a time otherwise, which made the work some ten times slower
+static const size_t NORMALIZE_BLOCK = 16384;
+static struct {
+    bool active = false, scanning = false;
+    // Both files are opened below the Arduino File and the C library's
+    // streams, which pass data on in small pieces whatever is asked of them:
+    // through those the work ran at about 1 MB a second
+    int from = -1, to = -1;
+    char path[100], newPath[108];
+    uint32_t dataOffset = 0;
+    size_t length = 0, done = 0; // samples
+    int peak = 0, target = 0;
+    float factor = 1, maxBoost = 1;
+    int16_t *block = nullptr;
+} normalizing;
+
+static void normalizeClose(bool removeNew) {
+    if (normalizing.from >= 0) close(normalizing.from);
+    bool made = normalizing.to >= 0;
+    if (made) close(normalizing.to);
+    normalizing.from = normalizing.to = -1;
+    if (made && removeNew && mounted) SD_MMC.remove(normalizing.newPath);
+    free(normalizing.block);
+    normalizing.block = nullptr;
+    normalizing.active = false;
+    if (made) updateSpace();
+}
+
+// The scan is over (or was not needed): the second file is made, with the first one's header
+static bool normalizeStartCopy() {
+    normalizing.scanning = false;
+    normalizing.done = 0;
+    if (normalizing.peak <= 0 || normalizing.peak * 100 >= normalizing.target * 99) return true; // silence, or there already: nothing to copy
+    normalizing.factor = min((float)normalizing.target / normalizing.peak, normalizing.maxBoost);
+    uint64_t needed = (uint64_t)normalizing.dataOffset + (uint64_t)normalizing.length * sizeof(int16_t) + 1024 * 1024;
+    updateSpace();
+    if (freeBytes < needed) {
+        Serial.printf("[storage] normalizing %s needs %llu MB free on the card, and there are %llu\n", normalizing.path,
+                      (unsigned long long)(needed >> 20), (unsigned long long)(freeBytes >> 20));
+        return false;
+    }
+    if (SD_MMC.exists(normalizing.newPath)) SD_MMC.remove(normalizing.newPath);
+    char full[128];
+    snprintf(full, sizeof(full), "%s%s", MOUNT_POINT, normalizing.newPath);
+    normalizing.to = open(full, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+    if (normalizing.to < 0 || lseek(normalizing.from, 0, SEEK_SET) != 0) return false;
+    for (uint32_t copied = 0; copied < normalizing.dataOffset;) { // the header as it is: its format, its times, its tag
+        size_t n = min((size_t)(normalizing.dataOffset - copied), NORMALIZE_BLOCK);
+        if (read(normalizing.from, normalizing.block, n) != (ssize_t)n) return false;
+        if (write(normalizing.to, normalizing.block, n) != (ssize_t)n) return false;
+        copied += n;
+    }
+    return true;
+}
+
+bool storageNormalizeBegin(const Moment &moment, int knownPeak, int targetPeak, float maxBoost) {
+    if (!mounted || normalizing.active || moment.samples || moment.length == 0) return false;
+    momentPath(normalizing.path, sizeof(normalizing.path), moment);
+    snprintf(normalizing.newPath, sizeof(normalizing.newPath), "%s%s", normalizing.path, NEW_SUFFIX);
+    char full[128];
+    snprintf(full, sizeof(full), "%s%s", MOUNT_POINT, normalizing.path);
+    normalizing.from = open(full, O_RDONLY);
+    normalizing.to = -1;
+    normalizing.block = (int16_t *)heap_caps_malloc(NORMALIZE_BLOCK, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
+    if (normalizing.from < 0 || !normalizing.block) {
+        normalizeClose(false);
+        return false;
+    }
+    normalizing.active = true;
+    normalizing.dataOffset = moment.dataOffset;
+    normalizing.length = moment.length;
+    normalizing.done = 0;
+    normalizing.target = targetPeak;
+    normalizing.maxBoost = maxBoost;
+    normalizing.peak = knownPeak;
+    normalizing.factor = 1;
+    normalizing.scanning = knownPeak <= 0;
+    bool ok = normalizing.scanning ? lseek(normalizing.from, moment.dataOffset, SEEK_SET) == (off_t)moment.dataOffset : normalizeStartCopy();
+    if (!ok) normalizeClose(true);
+    return ok;
+}
+
+int storageNormalizeStep() {
+    if (!normalizing.active) return -1;
+    if (!mounted) { // the card went meanwhile: the files went with it
+        normalizeClose(false);
+        return -1;
+    }
+    if (!normalizing.scanning && normalizing.to < 0) return 0; // nothing to copy
+    size_t want = min(normalizing.length - normalizing.done, NORMALIZE_BLOCK / sizeof(int16_t));
+    // The sound starts in the middle of a sector, after the header. A short
+    // first piece brings both files to a whole block, and every piece after
+    // it is whole sectors, which the card takes in one go
+    size_t at = (size_t)normalizing.dataOffset + normalizing.done * sizeof(int16_t);
+    if (at % NORMALIZE_BLOCK) want = min(want, (NORMALIZE_BLOCK - at % NORMALIZE_BLOCK) / sizeof(int16_t));
+    if (want > 0) {
+        size_t bytes = want * sizeof(int16_t);
+        if (read(normalizing.from, normalizing.block, bytes) != (ssize_t)bytes) {
+            normalizeClose(true);
+            return -1;
+        }
+        if (normalizing.scanning) {
+            int peak = normalizing.peak;
+            for (size_t i = 0; i < want; i++) peak = max(peak, abs((int)normalizing.block[i]));
+            normalizing.peak = peak;
+        } else {
+            float factor = normalizing.factor;
+            for (size_t i = 0; i < want; i++) {
+                normalizing.block[i] = (int16_t)constrain(lroundf(normalizing.block[i] * factor), -32768L, 32767L);
+            }
+            if (write(normalizing.to, normalizing.block, bytes) != (ssize_t)bytes) {
+                normalizeClose(true);
+                return -1;
+            }
+        }
+        normalizing.done += want;
+    }
+    if (normalizing.done < normalizing.length) return 1;
+    if (!normalizing.scanning) return 0;
+    if (!normalizeStartCopy()) {
+        normalizeClose(true);
+        return -1;
+    }
+    return normalizing.to >= 0 ? 1 : 0;
+}
+
+float storageNormalizeProgress() {
+    if (!normalizing.active || normalizing.length == 0) return 0;
+    float part = (float)normalizing.done / normalizing.length;
+    // A scan before the copy is the first third of the work: reading is quicker than writing
+    if (normalizing.scanning) return part / 3;
+    return normalizing.peak > 0 && normalizing.factor != 1 ? part : 1;
+}
+
+bool storageNormalizeFinish(Moment &moment, int &peak) {
+    if (!normalizing.active) return false;
+    peak = normalizing.peak;
+    if (normalizing.to < 0) { // left as it is, but for the mark
+        normalizeClose(false);
+        Moment marked = moment;
+        marked.normalized = 1;
+        if (updateChunk(normalizing.path, marked)) moment.normalized = 1;
+        return true;
+    }
+    // Everything the new file needs is in it before it takes the old one's
+    // place: its sound, and the playback gain that goes with that sound
+    bool written = fsync(normalizing.to) == 0;
+    written = close(normalizing.to) == 0 && written;
+    close(normalizing.from);
+    normalizing.from = normalizing.to = -1;
+    Moment changed = moment;
+    changed.normalized = 1;
+    changed.gain = min(8.0f, 29000.0f / (normalizing.peak * normalizing.factor));
+    bool ok = written && updateChunk(normalizing.newPath, changed);
+    // FAT can't rename onto a file that is there. Between the two lines only
+    // the new file exists, under its second name: loading the card finds it
+    // and gives it the first name (recoverNormalized)
+    ok = ok && SD_MMC.remove(normalizing.path) && SD_MMC.rename(normalizing.newPath, normalizing.path);
+    if (ok) {
+        moment.gain = changed.gain;
+        moment.normalized = 1;
+    }
+    else if (SD_MMC.exists(normalizing.path)) SD_MMC.remove(normalizing.newPath);
+    free(normalizing.block);
+    normalizing.block = nullptr;
+    normalizing.active = false;
+    updateSpace();
+    return ok;
+}
+
+void storageNormalizeAbort() {
+    if (normalizing.active) normalizeClose(true);
+}
+
+// A second file left by a normalizing that never ended. With the first file
+// still there it is unfinished, or finished and not yet put in place: it
+// goes. Alone, it is the whole new sound, and gets the first one's name.
+static void recoverNormalized(const char *folderPath) {
+    String found[4];
+    int count = 0;
+    File dir = SD_MMC.open(folderPath);
+    if (!dir) return;
+    bool isDirectory;
+    for (String name = dir.getNextFileName(&isDirectory); name.length() && count < 4; name = dir.getNextFileName(&isDirectory)) {
+        if (!isDirectory && name.endsWith(NEW_SUFFIX)) found[count++] = name;
+    }
+    dir.close();
+    for (int i = 0; i < count; i++) {
+        String path = found[i].startsWith("/") ? found[i] : String(folderPath) + "/" + found[i];
+        String first = path.substring(0, path.length() - strlen(NEW_SUFFIX));
+        if (SD_MMC.exists(first)) {
+            SD_MMC.remove(path);
+            Serial.printf("[storage] %s: an unfinished normalizing, removed; the recording is as it was\n", path.c_str());
+        } else if (SD_MMC.rename(path, first)) {
+            Serial.printf("[storage] %s: a finished normalizing, put in place\n", first.c_str());
+        }
+    }
 }
 
 File storageOpenMoment(const Moment &moment) {

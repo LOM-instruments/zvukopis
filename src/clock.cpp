@@ -79,6 +79,8 @@ static bool rtcRead(time_t &out) {
     return true;
 }
 
+bool clockChipTime(time_t &out) { return rtcRead(out); }
+
 static bool rtcWrite(time_t now) {
     tm t;
     gmtime_r(&now, &t);

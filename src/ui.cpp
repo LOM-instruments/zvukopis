@@ -10,6 +10,7 @@
 
 #include "EPD_3in97.h"
 #include "audio.h"
+#include "motion.h"
 #include "board_power.h"
 #include "cardreader.h"
 #include "icons.h"
@@ -98,6 +99,7 @@ enum Overlay {
     OVERLAY_GAIN,           // mic gain choices
     OVERLAY_VIEW,           // analysis: spectrogram or spectrum, the frequency scale, or back
     OVERLAY_VARISPEED,      // top speed and ramp
+    OVERLAY_TILT,           // tilt control: what each turn does, which way, how far
     OVERLAY_CONFIRM_UNSCHEDULE, // Cancel / Remove a scheduled recording
 };
 
@@ -106,15 +108,16 @@ static const int ROW_BACK = -1;     // sub-screens
 static const int ROW_CALENDAR = -1; // main list
 static const int ROW_LIBRARY = -2;  // main list, when the card has documents
 
-enum SettingsRow { SET_GAIN, SET_VARISPEED, SET_SCHEDULE, SET_WEB, SET_HOTSPOT, SET_SYNC, SET_GUIDE, SET_CARD_READER, SET_USB_MIC, SET_FORMAT, SET_UPDATE, SET_RESET, SET_ROWS };
+enum SettingsRow { SET_GAIN, SET_NORMALIZE, SET_VARISPEED, SET_TILT, SET_SCHEDULE, SET_WEB, SET_HOTSPOT, SET_SYNC, SET_GUIDE, SET_CARD_READER, SET_USB_MIC, SET_FORMAT, SET_UPDATE, SET_RESET, SET_ROWS };
 static const char *const UPDATE_URL = "https://zvukopis.lom.audio"; // the project page with the web flasher
 static const int GAIN_CHOICES[] = {GAIN_AUTO, 18, 24, 30, 36, 42, 48, 54};
 static const int GAIN_CHOICE_COUNT = sizeof(GAIN_CHOICES) / sizeof(GAIN_CHOICES[0]);
-// The long-press menu: the tags, then Frequency analysis, Delete..., Cancel
+// The long-press menu: the tags, then Frequency analysis, Normalize, Delete..., Cancel
 static int menuTags() { return configCategoryCount(); }
 static int menuAnalysis() { return menuTags(); }
-static int menuDelete() { return menuTags() + 1; }
-static int menuItems() { return menuTags() + 3; }
+static int menuNormalize() { return menuTags() + 1; }
+static int menuDelete() { return menuTags() + 2; }
+static int menuItems() { return menuTags() + 4; }
 // A tag a moment can show: a slot that is in use
 static bool tagShown(int tag) { return tag > TAG_NONE && tag <= configCategoryCount(); }
 
@@ -457,6 +460,9 @@ struct ViewState {
     int gainSetting;
     int varispeedMax, varispeedRamp;
     bool varispeedHold;
+    uint8_t tilt[sizeof(TiltSettings)]; // as bytes: the whole view is compared byte by byte
+    bool autoNormalize;
+    bool menuNormalizing; // the menu's moment is being normalized, or waits for it
     int gainNow;
     uint32_t configVersion; // categories or schedule edited on the web interface
     int scheduleCount;
@@ -552,6 +558,12 @@ static ViewState currentView() {
     v.varispeedMax = audioVarispeedMax();
     v.varispeedRamp = audioVarispeedRamp();
     v.varispeedHold = audioVarispeedHold();
+    {
+        TiltSettings tilt = audioTiltSettings();
+        memcpy(v.tilt, &tilt, sizeof(tilt));
+    }
+    v.autoNormalize = audioAutoNormalize();
+    v.menuNormalizing = overlay == OVERLAY_MENU && audioNormalizeWaiting(menuMoment);
     v.gainNow = screen == SCREEN_USB_MIC ? 0 : audioMicGain(); // not shown there, and a change must not refresh the panel
     v.configVersion = configVersion();
     Schedule next;
@@ -1422,6 +1434,21 @@ static void settingsRowText(SettingsRow row, const ViewState &v, const char *&ti
         title = "Varispeed";
         snprintf(detail, len, "Up to %dx, %s ramp%s", v.varispeedMax, varispeedRampName(v.varispeedRamp), v.varispeedHold ? ", keeps speed" : "");
         break;
+    case SET_NORMALIZE:
+        title = "Normalize recordings";
+        snprintf(detail, len, v.autoNormalize ? "On: new ones raised to -0.5 dBFS, 30 dB at most" : "Off; a moment's menu can still do it");
+        break;
+    case SET_TILT: {
+        title = "Tilt control";
+        TiltSettings tilt;
+        memcpy(&tilt, v.tilt, sizeof(tilt));
+        static const char *const roles[TILT_ROLE_COUNT] = {"nothing", "speed", "volume"};
+        enabled = motionAvailable();
+        if (!enabled) snprintf(detail, len, "No motion sensor found");
+        else if (tilt.role[0] == TILT_OFF && tilt.role[1] == TILT_OFF) snprintf(detail, len, "Off");
+        else snprintf(detail, len, "Sideways: %s, forward: %s", roles[tilt.role[0] % TILT_ROLE_COUNT], roles[tilt.role[1] % TILT_ROLE_COUNT]);
+        break;
+    }
     case SET_SCHEDULE:
         title = "Scheduled recordings";
         if (v.nextScheduleMinute >= 0) {
@@ -2604,6 +2631,88 @@ static void drawVarispeedPicker(const ViewState &v) {
     }
 }
 
+// Tilt control: one row for each thing that can be set, and a press moves
+// that row to its next value. Like the varispeed dialog it stays open until
+// it's left.
+enum TiltRow { TILT_ROW_SIDE, TILT_ROW_SIDE_WAY, TILT_ROW_FRONT, TILT_ROW_FRONT_WAY, TILT_ROW_FULL, TILT_ROW_CURVE, TILT_ROW_LOUD, TILT_ROWS };
+
+static void tiltRowText(const TiltSettings &tilt, int row, char *label, size_t len) {
+    static const char *const roles[TILT_ROLE_COUNT] = {"nothing", "speed", "volume"};
+    static const char *const curves[CURVE_COUNT] = {"gentle at first", "even", "quick at first"};
+    switch (row) {
+    case TILT_ROW_SIDE: snprintf(label, len, "Tilt sideways: %s", roles[tilt.role[0] % TILT_ROLE_COUNT]); break;
+    case TILT_ROW_FRONT: snprintf(label, len, "Tilt forward or back: %s", roles[tilt.role[1] % TILT_ROLE_COUNT]); break;
+    case TILT_ROW_SIDE_WAY:
+    case TILT_ROW_FRONT_WAY: {
+        int turn = row == TILT_ROW_SIDE_WAY ? 0 : 1;
+        const char *more = tilt.role[turn] == TILT_VOLUME ? "louder" : "faster";
+        const char *way = turn == 0 ? (tilt.reversed[0] ? "Left" : "Right") : (tilt.reversed[1] ? "Back" : "Forward");
+        if (tilt.role[turn] == TILT_OFF) snprintf(label, len, "     (not used)");
+        else snprintf(label, len, "     %s is %s", way, more);
+        break;
+    }
+    case TILT_ROW_FULL: snprintf(label, len, "Full effect at %d degrees", tilt.fullDeg); break;
+    case TILT_ROW_CURVE: snprintf(label, len, "Curve: %s", curves[tilt.curve % CURVE_COUNT]); break;
+    default: snprintf(label, len, "Loudest: %dx", tilt.loud); break;
+    }
+}
+
+// A press on a row: its next value
+static void tiltRowNext(TiltSettings &tilt, int row) {
+    switch (row) {
+    case TILT_ROW_SIDE:
+    case TILT_ROW_FRONT: {
+        int turn = row == TILT_ROW_SIDE ? 0 : 1, other = 1 - turn;
+        uint8_t was = tilt.role[turn];
+        tilt.role[turn] = (was + 1) % TILT_ROLE_COUNT;
+        // Speed and volume are each one turn's: taken from the other turn, that one gets what this one had
+        if (tilt.role[turn] != TILT_OFF && tilt.role[other] == tilt.role[turn]) tilt.role[other] = was;
+        break;
+    }
+    case TILT_ROW_SIDE_WAY: tilt.reversed[0] = !tilt.reversed[0]; break;
+    case TILT_ROW_FRONT_WAY: tilt.reversed[1] = !tilt.reversed[1]; break;
+    case TILT_ROW_FULL: {
+        int at = 0;
+        for (int i = 0; i < TILT_FULL_CHOICE_COUNT; i++) {
+            if (TILT_FULL_CHOICES[i] == tilt.fullDeg) at = i;
+        }
+        tilt.fullDeg = TILT_FULL_CHOICES[(at + 1) % TILT_FULL_CHOICE_COUNT];
+        break;
+    }
+    case TILT_ROW_CURVE: tilt.curve = (tilt.curve + 1) % CURVE_COUNT; break;
+    default: {
+        int at = 0;
+        for (int i = 0; i < TILT_LOUD_CHOICE_COUNT; i++) {
+            if (TILT_LOUD_CHOICES[i] == tilt.loud) at = i;
+        }
+        tilt.loud = TILT_LOUD_CHOICES[(at + 1) % TILT_LOUD_CHOICE_COUNT];
+        break;
+    }
+    }
+}
+
+static void drawTiltPicker(const ViewState &v) {
+    TiltSettings tilt;
+    memcpy(&tilt, v.tilt, sizeof(tilt));
+    shadeBehindDialog();
+    const int itemH = 40, y = 150, h = 100 + TILT_ROWS * itemH + 2 * 18 + 30;
+    const int w = SW - 2 * MARGIN - 16, x = (SW - w) / 2;
+    dialogBox(y, h);
+    drawText(x + 24, y + 44, &Bold32, "Tilt control", INK);
+    drawText(x + 24, y + 72, &Text17, "Hold the Settings button while a moment plays", INK);
+    for (int i = 0; i < TILT_ROWS; i++) {
+        int group = i < TILT_ROW_FULL ? 0 : 1;
+        int iy = y + 92 + i * itemH + group * 18;
+        bool chosen = i == v.overlayChoice;
+        uint16_t fg = chosen ? PAPER : INK;
+        if (chosen) canvas->fillRoundRect(x + 12, iy, w - 24, itemH - 4, 10, INK);
+        if (i == TILT_ROW_FULL) dottedLine(x + 24, x + w - 24, iy - 10);
+        char label[48];
+        tiltRowText(tilt, i, label, sizeof(label));
+        drawText(x + 28, iy + 26, &Text22, label, fg);
+    }
+}
+
 // Analysis: which view, how far up its frequency scale goes, or back to the
 // list. The two views come first, in the order of SpectrumView; then the
 // scales, in the order of SCALE_ZOOMS; the way back last.
@@ -2685,6 +2794,8 @@ static void drawMenu(const ViewState &v) {
         } else if (i == menuAnalysis()) {
             iconBars(x + 44, cy, 12, fg);
             label = "Frequency analysis";
+        } else if (i == menuNormalize()) {
+            label = v.menuNormalizing ? "Normalizing..." : moment.normalized ? "Normalized" : "Normalize to -0.5 dBFS";
         } else if (i == menuDelete()) {
             label = "Delete...";
         } else {
@@ -2807,6 +2918,9 @@ static void drawFooter(const ViewState &v) {
                 press = tagged ? "Remove tag" : "Tag";
             } else if (v.overlayChoice == menuAnalysis()) {
                 press = "Open";
+            } else if (v.overlayChoice == menuNormalize()) {
+                bool done = momentGet(momentIndexByNumber(v.menuMoment), moment) && moment.normalized;
+                press = v.menuNormalizing || done ? "Close" : "Normalize";
             } else {
                 press = v.overlayChoice == menuDelete() ? "Delete..." : "Cancel";
             }
@@ -2816,6 +2930,8 @@ static void drawFooter(const ViewState &v) {
             press = v.overlayChoice == VIEW_BACK ? "Back" : "Show";
         } else if (v.overlay == OVERLAY_VARISPEED) {
             press = "Use";
+        } else if (v.overlay == OVERLAY_TILT) {
+            press = "Change";
         } else if (v.overlayChoice == 0) {
             press = "Cancel";
         } else {
@@ -2824,7 +2940,7 @@ static void drawFooter(const ViewState &v) {
         }
         rocker[nr++] = {HINT_UPDOWN, "Select"};
         rocker[nr++] = {HINT_CLICK, press};
-        rocker[nr++] = {HINT_HOLD_CLICK, v.overlay == OVERLAY_VARISPEED ? "Hold: done" : "Hold: cancel"};
+        rocker[nr++] = {HINT_HOLD_CLICK, v.overlay == OVERLAY_VARISPEED || v.overlay == OVERLAY_TILT ? "Hold: done" : "Hold: cancel"};
         menuKeys = false; // the Settings button still closes it; the hold hint already says how to leave
     } else if (v.screen == SCREEN_TRANSFER) {
         rocker[nr++] = {HINT_CLICK, "Stop the web interface"};
@@ -2837,7 +2953,7 @@ static void drawFooter(const ViewState &v) {
         rocker[nr++] = {HINT_CLICK, "Leave (restarts)"};
         menuKeys = false;
     } else if (v.screen == SCREEN_SETTINGS) {
-        static const char *const presses[SET_ROWS] = {"Change", "Change", "Open", "Start", "Start", "Sync now", "Hide", "Start", "Start", "Format...", "How", "Reset..."};
+        static const char *const presses[SET_ROWS] = {"Change", "Turn on or off", "Change", "Change", "Open", "Start", "Start", "Sync now", "Hide", "Start", "Start", "Format...", "How", "Reset..."};
         rocker[nr++] = {HINT_UPDOWN, "Select"};
         rocker[nr++] = {HINT_CLICK, v.selected == ROW_BACK ? "Back" : presses[v.selected]};
         rocker[nr++] = {HINT_HOLD_CLICK, "Hold: back"};
@@ -3003,6 +3119,7 @@ static void render(const ViewState &v) {
         case OVERLAY_GAIN: drawGainPicker(v); break;
         case OVERLAY_VIEW: drawViewPicker(v); break;
         case OVERLAY_VARISPEED: drawVarispeedPicker(v); break;
+        case OVERLAY_TILT: drawTiltPicker(v); break;
         case OVERLAY_CONFIRM_UNSCHEDULE: drawUnscheduleDialog(v); break;
         }
     }
@@ -3175,6 +3292,7 @@ static const char *eventName(ButtonEvent event) {
     case BTN_LONG_CLICK: return "long click";
     case BTN_POWER: return "power";
     case BTN_MENU: return "menu";
+    case BTN_MENU_RELEASE: return "menu released";
     }
     return "?";
 }
@@ -3224,7 +3342,7 @@ static void openMenu(int index) {
 
 static void handleOverlay(ButtonEvent event) {
     int choices = overlay == OVERLAY_MENU ? menuItems() : overlay == OVERLAY_GAIN ? GAIN_CHOICE_COUNT : overlay == OVERLAY_VIEW ? VIEW_CHOICE_COUNT
-                : overlay == OVERLAY_VARISPEED ? VARISPEED_ITEMS : 2;
+                : overlay == OVERLAY_VARISPEED ? VARISPEED_ITEMS : overlay == OVERLAY_TILT ? (int)TILT_ROWS : 2;
     switch (event) {
     case BTN_UP:
         overlayChoice = (overlayChoice + choices - 1) % choices;
@@ -3249,6 +3367,9 @@ static void handleOverlay(ButtonEvent event) {
                 Moment moment;
                 int tag = 1 + overlayChoice;
                 if (momentGet(index, moment)) audioSetTag(index, moment.tag == tag ? TAG_NONE : tag);
+                overlay = OVERLAY_NONE;
+            } else if (overlayChoice == menuNormalize()) {
+                if (index >= 0 && !audioNormalizeWaiting(menuMoment)) audioNormalize(index);
                 overlay = OVERLAY_NONE;
             } else if (overlayChoice == menuDelete()) {
                 openOverlay(OVERLAY_CONFIRM_DELETE, 0);
@@ -3279,6 +3400,11 @@ static void handleOverlay(ButtonEvent event) {
             if (overlayChoice < VARISPEED_MAX_CHOICE_COUNT) audioSetVarispeed(VARISPEED_MAX_CHOICES[overlayChoice], -1, -1);
             else if (overlayChoice < VARISPEED_HOLD_FIRST) audioSetVarispeed(-1, overlayChoice - VARISPEED_MAX_CHOICE_COUNT, -1);
             else audioSetVarispeed(-1, -1, overlayChoice - VARISPEED_HOLD_FIRST);
+            overlaySince = millis();
+        } else if (overlay == OVERLAY_TILT) {
+            TiltSettings tilt = audioTiltSettings();
+            tiltRowNext(tilt, overlayChoice);
+            audioSetTiltSettings(tilt);
             overlaySince = millis();
         } else if (overlay == OVERLAY_VIEW) {
             overlay = OVERLAY_NONE;
@@ -3723,6 +3849,12 @@ static void handleSettings(ButtonEvent event) {
         case SET_SCHEDULE:
             openSchedule(SCREEN_SETTINGS);
             break;
+        case SET_NORMALIZE:
+            audioSetAutoNormalize(!audioAutoNormalize());
+            break;
+        case SET_TILT:
+            if (motionAvailable()) openOverlay(OVERLAY_TILT, 0);
+            break;
         case SET_VARISPEED: {
             int current = 0;
             for (int i = 0; i < VARISPEED_MAX_CHOICE_COUNT; i++) {
@@ -3785,6 +3917,10 @@ void uiHandleEvent(ButtonEvent event) {
 // Up or down held while a moment plays: when it was a tap, the speed comes back
 static uint32_t speedHeldSince = 0;
 static const uint32_t SPEED_TAP_MS = 250;
+// The Settings button held while a moment plays: the tilt sets the speed.
+// Let go soon and without a tilt, it was a click after all, and opens Settings.
+static uint32_t tiltHeldSince = 0;
+static const uint32_t TILT_CLICK_MS = 400;
 
 // Stops the web interface, or the wait for it, and goes back to its row in Settings
 static void leaveTransfer() {
@@ -3798,6 +3934,20 @@ static void handleEvent(ButtonEvent event) {
     Serial.printf("[ui] %lu ms: %s (screen %d, selected %d, audio %d, overlay %d)\n",
                   millis(), eventName(event), (int)screen, (int)selected, (int)audio, (int)overlay);
     lastActivity = millis();
+    if (event == BTN_MENU_RELEASE) {
+        // Means something only after a press that went to the tilt
+        if (!tiltHeldSince) return;
+        bool click = millis() - tiltHeldSince < TILT_CLICK_MS && !audioTiltUsed();
+        tiltHeldSince = 0;
+        audioSpeedTilt(false);
+        if (!click) return;
+        event = BTN_MENU;
+    } else if (event == BTN_MENU && audio == AUDIO_PLAYING && overlay == OVERLAY_NONE && audioTiltEnabled() &&
+               (screen == SCREEN_LIST || screen == SCREEN_DAY || screen == SCREEN_SPECTRUM)) {
+        audioSpeedTilt(true);
+        tiltHeldSince = millis();
+        return;
+    }
     editHeld = 0; // any key ends a value's run in the schedule editor, its own release among them
     if (batteryEmptyPage) {
         // A key after that page: the board stayed on after all (USB came just
@@ -3994,7 +4144,7 @@ void uiTick() {
     }
 
     if (overlay != OVERLAY_NONE) {
-        uint32_t timeout = overlay == OVERLAY_MENU || overlay == OVERLAY_VARISPEED ? MENU_TIMEOUT_MS : CONFIRM_TIMEOUT_MS;
+        uint32_t timeout = overlay == OVERLAY_MENU || overlay == OVERLAY_VARISPEED || overlay == OVERLAY_TILT ? MENU_TIMEOUT_MS : CONFIRM_TIMEOUT_MS;
         if (millis() - overlaySince > timeout) overlay = OVERLAY_NONE;
         bool aboutMoment = overlay == OVERLAY_MENU || overlay == OVERLAY_CONFIRM_DELETE;
         if (aboutMoment && momentIndexByNumber(menuMoment) < 0) overlay = OVERLAY_NONE; // deleted meanwhile

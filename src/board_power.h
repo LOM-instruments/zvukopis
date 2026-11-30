@@ -28,6 +28,7 @@ int batteryGaugePercent(); // the gauge's own reading, unsteadied
 // most once a minute (the sensor sleeps in between); NAN when it gave none.
 // The sensor sits on the board, beside the battery, inside the case.
 float boardTemperature();
+int batteryMillivolts(); // the battery's voltage as the PMIC measures it; 0 when it can't be read
 bool usbPowered();
 bool boardPowerReady(); // false when the PMIC did not answer at start-up: battery, USB and the PWR key are then unknown
 // One reading: on battery, and under 3.30 V or at 3 % or less by the gauge

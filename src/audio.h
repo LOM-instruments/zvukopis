@@ -5,6 +5,7 @@
 #include <time.h>
 
 #include "config.h"
+#include "tilt.h"
 
 // Sound moment engine on the board's ES8311 codec (mic in + speaker out over I2S).
 // A task on core 0 streams audio and carries out the requests below.
@@ -46,6 +47,7 @@ struct Moment {
     uint8_t waveform[WAVEFORM_BINS]; // loudness overview for the list, 0-255
     uint8_t micGainDb;               // the codec's gain when the recording ended (for the file's bext description)
     uint8_t micGainAuto;             // ... and whether that was auto gain
+    uint8_t normalized;              // its sound has been normalized: asked again, nothing is done to it
 };
 
 enum AudioState {
@@ -80,12 +82,38 @@ void audioDeleteNumber(int number);
 // something records or plays; those look for themselves when they start.
 void audioRecheckCard();
 void audioSetTag(int index, int tag); // a category slot, or TAG_NONE
+// Normalizing: the moment's sound is scaled so that its loudest sample sits
+// at -0.5 dBFS, in its file on the card (storage.h) or in memory. It is done
+// while nothing records or plays, a piece at a time; a recording or a
+// playback asked for meanwhile comes first and the work goes on after it.
+// Going to sleep puts it off until the next request of any kind.
+static const int NORMALIZE_PEAK = 30935; // -0.5 dBFS
+// The most a recording is raised by. A quiet room recorded at a low gain
+// peaks 60 dB and more under full scale; raised all the way it is the
+// codec's hiss at full level. Such a recording ends below the target.
+static const float NORMALIZE_MAX_BOOST = 31.623f; // 30 dB
+void audioNormalize(int index);
+// With this on, every new recording is normalized once it is saved. Kept in settings, on unless turned off.
+void audioSetAutoNormalize(bool on);
+bool audioAutoNormalize();
+// The number of the moment being normalized, 0 for none, and how far it is, 0..1
+int audioNormalizing(float *progress = nullptr);
+bool audioNormalizeWaiting(int number); // that moment is being normalized or waits for it
 void audioClearTagsAbove(int count); // moments tagged with a slot above `count` lose the tag
 // Tape-style varispeed while playing: +1 speeds up for as long as it's held,
 // -1 slows down, 0 lets go: the speed drifts back to normal, or stays, by the
 // setting; a tap then brings it back
 void audioSpeedHold(int direction);
 void audioSpeedTap();
+// The Settings button held while a moment plays: the speed follows the
+// device's tilt from how it is held at that moment (tilt.h). Let go, and the
+// speed stays or eases back, as after the rocker.
+void audioSpeedTilt(bool on);
+// Which turn does what, how far and which way round (tilt.h); kept in settings
+TiltSettings audioTiltSettings();
+void audioSetTiltSettings(const TiltSettings &settings);
+bool audioTiltEnabled(); // there is a motion sensor, and at least one turn is given something to do
+bool audioTiltUsed(); // since the last audioSpeedTilt(true), the tilt left its middle: more than a click of the button
 // Erases the SD card (FAT32) and drops its moments from the list; result in audioFormatResult()
 void audioFormatCard();
 int audioFormatResult(); // 0 none yet, 1 done, -1 failed
@@ -97,6 +125,7 @@ void audioStartUsbMic(); // the mic's samples go to usbMicFeed() from now on; ga
 // down and returns once that's done.
 void audioSuspend();
 bool audioAsleep(); // codec off, I2S stopped, no requests pending
+void audioResume(); // after the sleep: a normalizing that was put off for it goes on
 
 AudioState audioState();
 // False when the audio chain did not start (codec or I2S): nothing can be

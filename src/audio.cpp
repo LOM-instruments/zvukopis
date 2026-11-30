@@ -1,4 +1,6 @@
 #include "audio.h"
+#include "motion.h"
+#include "tilt.h"
 
 #include <Arduino.h>
 #include <Preferences.h>
@@ -84,6 +86,8 @@ enum CommandType : uint8_t {
     CMD_GAIN,
     CMD_USB_MIC,
     CMD_RECHECK_CARD,
+    CMD_NORMALIZE,
+    CMD_RESUME, // awake again: nothing to do but to look at what was put off for the sleep
 };
 
 struct Command {
@@ -126,6 +130,9 @@ static volatile int playingIndex = -1;
 static volatile double playPos = 0; // in samples; fractional with varispeed
 static volatile float speed = 1;
 static volatile int speedDirection = 0;
+static float volume = 1, volumeBefore = 1; // the lean's factor on the playing moment's level, this chunk's and the last one's
+static volatile bool tiltOn = false, tiltUsed = false;
+static TiltSettings tiltSettings; // read by the audio task a field at a time, written by the UI: bytes, so never half a value // the Settings button held: the speed follows the tilt
 static volatile int formatResult = 0;
 static volatile int gainSetting = GAIN_AUTO; // dB, or GAIN_AUTO
 static volatile int gainNow = DEFAULT_AUTO_GAIN_DB; // what the codec is set to
@@ -415,11 +422,16 @@ static void analyse(Moment &moment, const int16_t *samples) {
     }
 }
 
+// The loudest sample of the recording just streamed to the card, and which
+// moment that was: normalizing it right away needs no reading for the peak
+static int envelopePeak = 0, envelopeMoment = 0;
+
 // Playback gain and list waveform from the envelope of a streamed recording
 static void analyseEnvelope(Moment &moment, size_t samples) {
     size_t used = max((size_t)1, (samples / CHUNK_FRAMES + envelopeChunks - 1) / envelopeChunks);
     int peak = 1;
     for (size_t i = 0; i < used; i++) peak = max(peak, (int)envelope[i]);
+    envelopePeak = peak;
     moment.gain = min(MAX_PLAYBACK_GAIN, 29000.0f / peak);
     for (int b = 0; b < WAVEFORM_BINS; b++) {
         size_t from = used * b / WAVEFORM_BINS, to = max(from + 1, used * (b + 1) / WAVEFORM_BINS);
@@ -535,6 +547,9 @@ static bool recheckCard() {
     return true;
 }
 
+static volatile bool autoNormalize = true; // every new recording is normalized once it is saved
+static void normalizeAdd(int number, bool first = false);
+
 static bool cancelWanted = false; // discard what was recorded
 
 static void finishRecording() {
@@ -579,6 +594,9 @@ static void finishRecording() {
             if (cardFailed) {
                 Serial.println("[audio] the SD card stopped taking the recording: it ends there, and what was written is kept");
                 setNotice(AUDIO_NOTICE_CARD_FAILED);
+            } else if (autoNormalize) {
+                envelopeMoment = moment.number;
+                normalizeAdd(moment.number);
             }
         }
         // A card that failed may be full, or out of its slot: asked now, so
@@ -601,6 +619,15 @@ static void finishRecording() {
     moment.length = length;
     moment.micGainDb = gainNow;
     moment.micGainAuto = gainSetting == GAIN_AUTO;
+    if (autoNormalize) { // still in memory: scaled before it is saved anywhere
+        int peak = 0;
+        for (size_t i = 0; i < length; i++) peak = max(peak, abs((int)scratch[i]));
+        if (peak > 0 && peak * 100 < NORMALIZE_PEAK * 99) {
+            float factor = min((float)NORMALIZE_PEAK / peak, NORMALIZE_MAX_BOOST);
+            for (size_t i = 0; i < length; i++) scratch[i] = (int16_t)constrain(lroundf(scratch[i] * factor), -32768L, 32767L);
+        }
+        moment.normalized = 1;
+    }
     analyse(moment, scratch);
 
     // On the card if possible, else (no card, or the write failed) in PSRAM
@@ -640,6 +667,9 @@ static void startPlayback(int index) {
     speed = 1;
     stepBefore = (float)(moments[index].sampleRate ? moments[index].sampleRate : SAMPLE_RATE) / SAMPLE_RATE;
     speedDirection = 0;
+    tiltOn = false;
+    volume = volumeBefore = 1;
+    motionRun(true); // awake for the whole playback: by the time the button is held it knows which way is down
     returning = false;
     restoreSpeed = false;
     waitedAtStart = 0;
@@ -677,6 +707,8 @@ static void startPlayback(int index) {
 
 static void stopPlayback() {
     digitalWrite(PA_ENABLE_PIN, LOW);
+    tiltOn = false;
+    motionRun(false);
     if (underruns) Serial.printf("[play] %lu chunks waited on the card\n", (unsigned long)underruns);
     bool onCard = readerMoment >= 0;
     if (readerTaskHandle) { // without the reader nothing plays from the card, and there is nobody to tell
@@ -806,8 +838,163 @@ static int indexOfNumber(int number) {
     return -1;
 }
 
+// --- Normalizing (audio.h) ---
+
+static const int NORMALIZE_QUEUE = 16;
+static int normalizeQueue[NORMALIZE_QUEUE]; // moment numbers, the next one first; touched under momentLock
+static volatile int normalizeWaitingCount = 0;
+static volatile int normalizeNumber = 0;    // the one in hand: its files are open in storage
+static volatile bool normalizeHeld = false; // going to sleep: nothing more until the next request
+static uint32_t normalizeStarted = 0;
+
+static void normalizeAdd(int number, bool first) {
+    xSemaphoreTake(momentLock, portMAX_DELAY);
+    bool there = normalizeNumber == number;
+    for (int i = 0; i < normalizeWaitingCount; i++) there = there || normalizeQueue[i] == number;
+    if (!there && normalizeWaitingCount < NORMALIZE_QUEUE) {
+        if (first) {
+            memmove(&normalizeQueue[1], &normalizeQueue[0], normalizeWaitingCount * sizeof(int));
+            normalizeQueue[0] = number;
+        } else {
+            normalizeQueue[normalizeWaitingCount] = number;
+        }
+        normalizeWaitingCount = normalizeWaitingCount + 1;
+        listVersion++;
+    }
+    xSemaphoreGive(momentLock);
+}
+
+// The one in hand is given up; with `again` it waits its turn anew, from the start
+static void normalizeAbort(bool again) {
+    int number = normalizeNumber;
+    if (!number) return;
+    storageNormalizeAbort();
+    normalizeNumber = 0;
+    Serial.printf("[normalize] Moment %d put off%s\n", number, again ? "" : " for good");
+    if (again) normalizeAdd(number, true);
+    else listVersion++;
+}
+
+static bool normalizePending() { return !normalizeHeld && (normalizeNumber != 0 || normalizeWaitingCount > 0); }
+
+// The loudest sample, from the playback gain when that tells it: the gain is
+// 29000 over the peak unless it was held at its top, or stands at 1 for a
+// recording whose end was never seen
+static int peakFromGain(const Moment &moment) {
+    if (moment.gain <= 0 || moment.gain >= MAX_PLAYBACK_GAIN || moment.gain == 1) return 0;
+    return (int)lroundf(29000.0f / moment.gain);
+}
+
+static void normalizeInMemory(int index) {
+    int16_t *samples = moments[index].samples;
+    size_t length = moments[index].length;
+    int peak = 0;
+    for (size_t i = 0; i < length; i++) peak = max(peak, abs((int)samples[i]));
+    float factor = 1;
+    if (peak > 0 && peak * 100 < NORMALIZE_PEAK * 99) {
+        factor = min((float)NORMALIZE_PEAK / peak, NORMALIZE_MAX_BOOST);
+        for (size_t i = 0; i < length; i++) samples[i] = (int16_t)constrain(lroundf(samples[i] * factor), -32768L, 32767L);
+    }
+    xSemaphoreTake(momentLock, portMAX_DELAY);
+    if (peak > 0) moments[index].gain = min(MAX_PLAYBACK_GAIN, 29000.0f / (peak * factor));
+    moments[index].normalized = 1;
+    listVersion++;
+    xSemaphoreGive(momentLock);
+    Serial.printf("[normalize] Moment %d in memory: its peak was %d\n", moments[index].number, peak);
+}
+
+// A piece of the work, a few milliseconds of it: called while nothing records or plays
+static void normalizeWork() {
+    if (!normalizeNumber) {
+        xSemaphoreTake(momentLock, portMAX_DELAY);
+        int number = normalizeWaitingCount > 0 ? normalizeQueue[0] : 0;
+        if (number) {
+            normalizeWaitingCount = normalizeWaitingCount - 1;
+            memmove(&normalizeQueue[0], &normalizeQueue[1], normalizeWaitingCount * sizeof(int));
+        }
+        xSemaphoreGive(momentLock);
+        int index = indexOfNumber(number);
+        if (index < 0) return; // deleted since
+        if (moments[index].normalized) {
+            Serial.printf("[normalize] Moment %d has been normalized before: left as it is\n", number);
+            listVersion++;
+            return;
+        }
+        if (moments[index].samples) {
+            normalizeInMemory(index);
+            return;
+        }
+        // A recording whose sound did not all reach the card may peak lower
+        // than the recorder saw: it then ends a little under the target, never over
+        int known = number == envelopeMoment ? envelopePeak : peakFromGain(moments[index]);
+        envelopeMoment = 0;
+        if (!storageNormalizeBegin(moments[index], known, NORMALIZE_PEAK, NORMALIZE_MAX_BOOST)) {
+            Serial.printf("[normalize] Moment %d could not be started\n", number);
+            listVersion++;
+            return;
+        }
+        normalizeNumber = number;
+        normalizeStarted = millis();
+        return;
+    }
+    int more = storageNormalizeStep();
+    if (more > 0) return;
+    int number = normalizeNumber;
+    int index = indexOfNumber(number);
+    if (more < 0 || index < 0) {
+        if (more == 0) storageNormalizeAbort();
+        Serial.printf("[normalize] Moment %d failed: the recording is as it was\n", number);
+    } else {
+        Moment moment = moments[index];
+        int peak = 0;
+        if (storageNormalizeFinish(moment, peak)) {
+            xSemaphoreTake(momentLock, portMAX_DELAY);
+            moments[index].gain = moment.gain;
+            moments[index].normalized = moment.normalized;
+            xSemaphoreGive(momentLock);
+            if (peak > 0 && peak * 100 < NORMALIZE_PEAK * 99) {
+                float boost = min((float)NORMALIZE_PEAK / peak, NORMALIZE_MAX_BOOST);
+                Serial.printf("[normalize] Moment %d: peak %d (%.1f dBFS) raised by %.1f dB to %.1f dBFS in %lu ms\n", number, peak,
+                              20 * log10f(peak / 32768.0f), 20 * log10f(boost), 20 * log10f(peak * boost / 32768.0f), millis() - normalizeStarted);
+            } else {
+                Serial.printf("[normalize] Moment %d left as it is: its peak is %d\n", number, peak);
+            }
+        } else {
+            Serial.printf("[normalize] Moment %d: the new file could not be put in place; the recording is as it was\n", number);
+        }
+    }
+    normalizeNumber = 0;
+    xSemaphoreTake(momentLock, portMAX_DELAY);
+    listVersion++;
+    xSemaphoreGive(momentLock);
+}
+
 static void handleCommand(const Command &cmd) {
+    // What the request does to a normalizing in hand. A recording or a
+    // playback only makes it wait. Anything that renames, removes or lets go
+    // of files gives it up first; it starts anew afterwards, unless the card
+    // is being emptied or handed over.
     switch (cmd.type) {
+    case CMD_DELETE:
+    case CMD_TAG:
+    case CMD_TAGS_ABOVE:
+    case CMD_RECHECK_CARD:
+    case CMD_SUSPEND:
+        normalizeAbort(true);
+        break;
+    case CMD_FORMAT:
+    case CMD_USB_MIC:
+        normalizeAbort(false);
+        normalizeWaitingCount = 0;
+        break;
+    default:
+        break;
+    }
+    normalizeHeld = cmd.type == CMD_SUSPEND;
+    switch (cmd.type) {
+    case CMD_NORMALIZE:
+        normalizeAdd(cmd.arg);
+        break;
     case CMD_RECORD_START:
         if (state == AUDIO_PLAYING) stopPlayback();
         if (state == AUDIO_IDLE) {
@@ -902,6 +1089,7 @@ static void handleCommand(const Command &cmd) {
     case CMD_USB_MIC:
         if (state == AUDIO_PLAYING) stopPlayback();
         if (state == AUDIO_IDLE && audioWake()) state = AUDIO_USB_MIC;
+        break;    case CMD_RESUME:
         break;
     }
 }
@@ -987,13 +1175,45 @@ static void readerTask(void *) {
 }
 
 static void updateSpeed() {
+    // The volume follows the lean only while the button is held: let go, it
+    // glides back to the moment's own level
+    if (!tiltOn) {
+        volume += (1 - volume) * 0.1f;
+        if (fabsf(1 - volume) < 0.002f) volume = 1;
+    }
     int direction = speedDirection;
     float s = speed;
     if (direction == 0 && restoreSpeed) {
         s = speedAtPress; // a tap moved the speed a little before it was known as a tap: undo that
         restoreSpeed = false;
     }
-    if (direction != 0) {
+    bool tiltSpeeds = false;
+    if (tiltOn) {
+        // Each turn says where its speed or volume should be, and that goes
+        // there over a few chunks: no step when the button goes down
+        float turned[2] = {motionTilt(), motionLean()};
+        float target = 1, loud = 1;
+        for (int t = 0; t < 2; t++) {
+            float degrees = tiltSettings.reversed[t] ? -turned[t] : turned[t];
+            if (tiltSettings.role[t] == TILT_SPEED && !tiltSpeeds) {
+                target = tiltSpeed(degrees, maxSpeedSetting, tiltSettings.fullDeg, tiltSettings.curve);
+                tiltSpeeds = true;
+            } else if (tiltSettings.role[t] == TILT_VOLUME) {
+                loud = tiltVolume(degrees, tiltSettings.loud, tiltSettings.fullDeg, tiltSettings.curve);
+            }
+        }
+        if (target != 1 || loud != 1) tiltUsed = true;
+        volume += (loud - volume) * 0.25f;
+        if (tiltSpeeds) {
+            s += (target - s) * 0.25f;
+            if (fabsf(target - s) < 0.002f) s = target;
+            returning = false;
+            restoreSpeed = false;
+        }
+    }
+    if (tiltSpeeds) {
+        // set above
+    } else if (direction != 0) {
         // Towards the held direction: by steps away from zero, straight through
         // zero inside the scrub band, like a reel slowed to a stop and turned
         float towards = direction > 0 ? 1 : -1;
@@ -1038,11 +1258,19 @@ static size_t playbackChunk(const Moment &moment, int16_t *out, size_t frames) {
         }
         float frac = (float)(pos - i);
         float s = (sampleAt(moment, i, missed) * (1 - frac) + sampleAt(moment, i + 1, missed) * frac) * moment.gain;
+        if (volume != 1 || volumeBefore != 1) {
+            s *= volumeBefore + (volume - volumeBefore) * (n + 1) / frames;
+            // Louder than the moment was levelled for: its peaks are rounded off instead of cut
+            const float KNEE = 20000, ROOM = 32767 - KNEE;
+            float size = fabsf(s);
+            if (size > KNEE) s = copysignf(KNEE + ROOM * tanhf((size - KNEE) / ROOM), s);
+        }
         out[2 * n] = out[2 * n + 1] = (int16_t)constrain(s, -32768.0f, 32767.0f);
         pos += step;
         n++;
     }
     stepBefore = stepAfter;
+    volumeBefore = volume;
     playPos = pos;
     if (missed) {
         underruns++;
@@ -1053,7 +1281,7 @@ static size_t playbackChunk(const Moment &moment, int16_t *out, size_t frames) {
     // a tap or a push up plays it forwards again, and then ends as it does at
     // its other end. Without this it stood at the start for good, playing
     // nothing, and kept the device from going to sleep.
-    if (pos < 0 && stepAfter < 0 && speedDirection == 0 && holdSetting && !returning) {
+    if (pos < 0 && stepAfter < 0 && speedDirection == 0 && !tiltOn && holdSetting && !returning) {
         if (++waitedAtStart >= START_WAIT_CHUNKS) return 0;
     } else {
         waitedAtStart = 0;
@@ -1074,9 +1302,15 @@ static void audioTask(void *) {
             // and the main loop, seeing nothing going on, sent the chip into
             // light sleep in the middle of it: on battery a press on a moment
             // played nothing until the next key or the next minute.
-            if (xQueuePeek(commandQueue, &cmd, portMAX_DELAY) == pdTRUE) {
+            // With a normalizing to do, the wait for a request is no wait: a
+            // piece of that work is done whenever none is there
+            bool work = state == AUDIO_IDLE && normalizePending();
+            if (xQueuePeek(commandQueue, &cmd, work ? 0 : portMAX_DELAY) == pdTRUE) {
                 handleCommand(cmd);
                 xQueueReceive(commandQueue, &cmd, 0); // the same one: only this task takes from the queue
+            } else if (work) {
+                normalizeWork();
+                vTaskDelay(1); // the other tasks of this core get their turn between the pieces
             }
             idleSince = millis();
             continue;
@@ -1228,6 +1462,11 @@ bool audioInit() {
     maxSpeedSetting = prefs.getInt("vmax", 3);
     rampSetting = constrain(prefs.getInt("vramp", RAMP_NORMAL), 0, RAMP_COUNT - 1);
     holdSetting = prefs.getInt("vhold", 0) != 0;
+    autoNormalize = prefs.getBool("autonorm", true);
+    {
+        TiltSettings saved;
+        if (prefs.getBytesLength("tilt") == sizeof(saved) && prefs.getBytes("tilt", &saved, sizeof(saved)) == sizeof(saved)) tiltSettings = saved;
+    }
     if (gainSetting != GAIN_AUTO && gainSetting < MIN_GAIN_DB) gainSetting = MIN_GAIN_DB; // saved by a firmware that allowed less
     prefs.end();
 
@@ -1313,6 +1552,63 @@ void audioSpeedHold(int direction) {
     if (direction != 0 && speedDirection == 0) speedAtPress = speed;
     speedDirection = direction;
 }
+void audioResume() {
+    if (ready) sendCommand(CMD_RESUME);
+}
+
+void audioNormalize(int index) {
+    int number;
+    if (numberAt(index, number)) sendCommand(CMD_NORMALIZE, number);
+}
+
+void audioSetAutoNormalize(bool on) {
+    autoNormalize = on;
+    Preferences prefs;
+    prefs.begin("zvukopis", false);
+    prefs.putBool("autonorm", on);
+    prefs.end();
+}
+
+bool audioAutoNormalize() { return autoNormalize; }
+
+int audioNormalizing(float *progress) {
+    int number = normalizeNumber;
+    if (progress) *progress = number ? storageNormalizeProgress() : 0;
+    return number;
+}
+
+bool audioNormalizeWaiting(int number) {
+    if (normalizeNumber == number) return true;
+    bool waiting = false;
+    xSemaphoreTake(momentLock, portMAX_DELAY);
+    for (int i = 0; i < normalizeWaitingCount; i++) waiting = waiting || normalizeQueue[i] == number;
+    xSemaphoreGive(momentLock);
+    return waiting;
+}
+
+TiltSettings audioTiltSettings() { return tiltSettings; }
+
+void audioSetTiltSettings(const TiltSettings &settings) {
+    tiltSettings = settings;
+    Preferences prefs;
+    prefs.begin("zvukopis", false);
+    prefs.putBytes("tilt", &settings, sizeof(settings));
+    prefs.end();
+}
+
+bool audioTiltEnabled() {
+    return motionAvailable() && (tiltSettings.role[0] != TILT_OFF || tiltSettings.role[1] != TILT_OFF);
+}
+
+void audioSpeedTilt(bool on) {
+    if (on) {
+        if (state != AUDIO_PLAYING || !audioTiltEnabled()) return;
+        motionZero();
+        tiltUsed = false;
+    }
+    tiltOn = on;
+}
+bool audioTiltUsed() { return tiltUsed; }
 void audioSpeedTap() {
     restoreSpeed = true;
     returning = true;
@@ -1366,7 +1662,7 @@ void audioSuspend() {
     if (xSemaphoreTake(suspendDone, pdMS_TO_TICKS(15000)) != pdTRUE) Serial.println("Audio suspend timed out");
 }
 
-bool audioAsleep() { return !running && uxQueueMessagesWaiting(commandQueue) == 0; }
+bool audioAsleep() { return !running && uxQueueMessagesWaiting(commandQueue) == 0 && !normalizePending(); }
 
 AudioState audioState() { return state; }
 

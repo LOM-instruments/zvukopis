@@ -35,6 +35,8 @@ The screen keeps still while recording, because the panel's refresh interference
 
 **Mic gain** sets how much the microphone's signal is amplified, and you find it in Settings. *Auto* follows the loudness of the environment and is right for most things; a fixed value from 18 to 54 dB is better for a sound you know, such as a concert or a quiet night.
 
+After a recording is saved, Zvukopis **normalizes** it: the whole recording is made louder by one amount, so that its loudest point sits just below the loudest a file can hold (at -0.5 dBFS). A quiet recording is raised by 30 dB at most, because beyond that it would mostly be the microphone's own hiss. This happens by itself in the background, and you can record and listen meanwhile. It needs as much free room on the card as the recording takes. You can turn it off under *Normalize recordings* in Settings, and normalize a single moment from its menu.
+
 ## How Auto gain works
 
 Auto gain is deliberately simple, and it is not a limiter. It moves the microphone gain in steps while a recording runs, and it only ever reacts to what it has already heard.
@@ -56,12 +58,15 @@ To listen to a moment, move to it in the list and press the side switch in. It p
 
 While it plays, hold the switch up or down and the speed changes like a tape reel: up is faster, down is slower, and past standstill the sound runs backwards. Let go and it eases back to normal, or, if you prefer, the speed stays where you left it and a tap of the switch brings it back. How far the speed can go (up to six times, or never above normal), how quickly it changes, and what happens when you let go are all set under *Varispeed* in Settings, on the device or on the web interface.
 
+You can also change the speed and the volume by tilting the device. While a moment plays, hold the Settings button and tilt: to the right the sound runs faster, to the left it slows down, stops and then runs backwards; tilted forward it gets louder, and tilted back it gets quieter. The way you hold the device when you press the button counts as the middle, and within ten degrees of it nothing changes. When you let go of the button, the volume returns to normal, and the speed behaves as it does after the switch. A short press of the Settings button still opens Settings. What each tilt does, which way round it works, how far you have to tilt and how loud it can get are set under *Tilt control* in Settings.
+
 ## What else you can do with a moment
 
 Hold the switch in on a moment to open its menu, which is titled with the moment's number.
 
 - **Tag it.** The first entries are the tags: sound, music, note, biophony (the sounds of living things) and anthropophony (the sounds people make), unless you renamed them or added your own on the web interface (up to twelve; with many, the list scrolls). A tag helps you find the moment later; it does not mean the recording is about that. Choosing the same tag again removes it.
 - **Frequency analysis.** This opens a spectrogram of the whole moment: a picture of the sound in which time runs from left to right, frequency from 0 kHz at the bottom to 48 kHz at the top, and darker ink means a louder sound. Up and down step through four contrast levels, and pressing in plays the moment with a playhead on the picture. Hold in for more: the spectrum (an FFT graph, which shows how loud each frequency is on average over the whole moment), a scale of 0 to 24 or 0 to 12 kHz (which suits birdsong and speech, and stays until you change it), or the way back to the moments.
+- **Normalize.** Raises the moment's level in the way described under Recording. A moment that has been normalized shows *Normalized* here, and nothing more is done to it.
 - **Delete.** Zvukopis asks you to confirm first, because deleting takes the file off the card and cannot be undone.
 - **Cancel.** This closes the menu without changing anything. Holding the switch in again does the same.
 
@@ -135,7 +140,9 @@ With the USB cable in a computer or a tablet, Settings > *USB microphone* turns 
 ## Settings, in order
 
 - **Mic gain.** Sets how much the microphone's signal is amplified: *Auto*, or a fixed value from 18 to 54 dB in steps of 6 dB. A low value suits loud sounds and a high one quiet sounds.
+- **Normalize recordings.** Turns the normalizing of new recordings on or off; it is on at first. Each new recording is then raised to -0.5 dBFS, by 30 dB at most.
 - **Varispeed.** Sets how the playback speed behaves when you hold the switch up or down: the top speed (1, 2, 3, 4 or 6 times; at 1 the sound never runs faster than normal, so the switch only slows it down and turns it backwards), the ramp (how quickly the speed changes) and whether letting go brings the speed back to normal or keeps it.
+- **Tilt control.** Sets what tilting the device does while you hold the Settings button during playback. Each press on a row moves it to its next value: what tilting sideways changes (the speed, the volume or nothing) and which way is faster or louder, the same for tilting forward or back, the angle at which the effect is whole (30, 45, 60 or 90 degrees), the curve (gentle at first, even, or quick at first) and the loudest volume (2, 4 or 8 times).
 - **Scheduled recordings.** Opens the list of the recordings that are planned; the clock has to be set for them. *Schedule a recording* adds one: you set its day, its time, its length and whether it happens once or every day. To change a value, press in on it, move the switch up or down (holding it goes faster) and press in again; when everything is right, choose *Save*. In the list, pressing in on a planned recording lets you change it, and holding in removes it; Zvukopis asks first. Recordings can also be scheduled on the web interface, where the time can be set to the second.
 - **Web interface.** Starts the web interface on your Wi-Fi network, so that a phone or a computer on the same network can open its page. When no known network is in range, it starts on its own hotspot instead.
 - **Web interface on own hotspot.** Starts the web interface on a network that Zvukopis makes itself, for places without Wi-Fi.

@@ -14,6 +14,7 @@ enum ButtonEvent {
     BTN_LONG_CLICK, // fires once while the click button is held
     BTN_POWER,      // PWR held 2 s
     BTN_MENU,       // BOOT pressed
+    BTN_MENU_RELEASE,
 };
 
 void buttonsInit();
