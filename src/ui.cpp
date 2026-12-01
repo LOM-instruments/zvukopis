@@ -108,7 +108,24 @@ static const int ROW_BACK = -1;     // sub-screens
 static const int ROW_CALENDAR = -1; // main list
 static const int ROW_LIBRARY = -2;  // main list, when the card has documents
 
-enum SettingsRow { SET_GAIN, SET_NORMALIZE, SET_VARISPEED, SET_TILT, SET_SCHEDULE, SET_WEB, SET_HOTSPOT, SET_SYNC, SET_GUIDE, SET_CARD_READER, SET_USB_MIC, SET_FORMAT, SET_UPDATE, SET_RESET, SET_ROWS };
+// Every row there is, in one order; which of them a screen shows, and in what
+// order, is in the two lists below. `selected` is a place in the list shown.
+enum SettingsRow { SET_GAIN, SET_NORMALIZE, SET_VARISPEED, SET_TILT, SET_SCHEDULE, SET_WEB, SET_HOTSPOT, SET_SYNC, SET_GUIDE, SET_CARD_READER, SET_USB_MIC, SET_FORMAT, SET_UPDATE, SET_RESET, SET_ADVANCED, SET_ROWS };
+static const SettingsRow MAIN_ROWS[] = {SET_GAIN, SET_SCHEDULE, SET_WEB, SET_HOTSPOT, SET_SYNC, SET_GUIDE, SET_ADVANCED, SET_CARD_READER, SET_USB_MIC, SET_FORMAT, SET_UPDATE, SET_RESET};
+// Advanced settings: what most people never need to change
+static const SettingsRow ADVANCED_ROWS[] = {SET_VARISPEED, SET_TILT, SET_NORMALIZE};
+static volatile bool settingsAdvanced = false; // the Settings screen shows the advanced rows
+static int settingsCount(bool advanced) { return advanced ? sizeof(ADVANCED_ROWS) / sizeof(ADVANCED_ROWS[0]) : sizeof(MAIN_ROWS) / sizeof(MAIN_ROWS[0]); }
+static SettingsRow settingsRowAt(bool advanced, int place) {
+    return (advanced ? ADVANCED_ROWS : MAIN_ROWS)[constrain(place, 0, settingsCount(advanced) - 1)];
+}
+// Where a row is in the main list
+static int settingsPlace(SettingsRow row) {
+    for (int i = 0; i < settingsCount(false); i++) {
+        if (MAIN_ROWS[i] == row) return i;
+    }
+    return 0;
+}
 static const char *const UPDATE_URL = "https://zvukopis.lom.audio"; // the project page with the web flasher
 static const int GAIN_CHOICES[] = {GAIN_AUTO, 18, 24, 30, 36, 42, 48, 54};
 static const int GAIN_CHOICE_COUNT = sizeof(GAIN_CHOICES) / sizeof(GAIN_CHOICES[0]);
@@ -473,6 +490,7 @@ struct ViewState {
     int spectrumContrast;
     int spectrumScale;
     bool guide;
+    bool settingsAdvanced;
     bool quickRecord; // the recording screen shown ahead of a quick recording
     int libraryCount;
     int readerPage;
@@ -579,6 +597,7 @@ static ViewState currentView() {
     v.spectrumContrast = spectrumContrast;
     v.spectrumScale = spectrumScale;
     v.guide = showGuide;
+    v.settingsAdvanced = settingsAdvanced;
     v.quickRecord = quickRecordScreen;
     v.libraryCount = libraryCount();
     v.readerPage = readerPage;
@@ -1407,6 +1426,11 @@ static void drawCalendar(const ViewState &v) {
     }
 }
 
+// The rows' icons (icons.h), in the order of SettingsRow
+static const int ROW_ICON_SIZE = IconRowGainSize;
+static const uint8_t *const ROW_ICONS[SET_ROWS] = {IconRowGain, IconRowNormalize, IconRowVarispeed, IconRowTilt, IconRowSchedule, IconRowWeb, IconRowHotspot, IconRowSync,
+                                                   IconRowGuide, IconRowCardReader, IconRowUsbMic, IconRowFormat, IconRowUpdate, IconRowReset, IconRowAdvanced};
+
 static void settingsRowText(SettingsRow row, const ViewState &v, const char *&title, char *detail, size_t len,
                             bool &enabled) {
     enabled = true;
@@ -1434,9 +1458,13 @@ static void settingsRowText(SettingsRow row, const ViewState &v, const char *&ti
         title = "Varispeed";
         snprintf(detail, len, "Up to %dx, %s ramp%s", v.varispeedMax, varispeedRampName(v.varispeedRamp), v.varispeedHold ? ", keeps speed" : "");
         break;
+    case SET_ADVANCED:
+        title = "Advanced settings";
+        snprintf(detail, len, "Varispeed, tilt control, normalizing");
+        break;
     case SET_NORMALIZE:
         title = "Normalize recordings";
-        snprintf(detail, len, v.autoNormalize ? "On: new ones raised to -0.5 dBFS, 30 dB at most" : "Off; a moment's menu can still do it");
+        snprintf(detail, len, v.autoNormalize ? "On: new ones raised to -0.5 dBFS" : "Off; a moment's menu can still do it");
         break;
     case SET_TILT: {
         title = "Tilt control";
@@ -1513,14 +1541,20 @@ static void settingsRowText(SettingsRow row, const ViewState &v, const char *&ti
 }
 
 static void drawSettings(const ViewState &v) {
-    drawSubHeader(v, "Settings", FIRMWARE_VERSION); // the firmware's version, with the date and time at the right
+    drawSubHeader(v, v.settingsAdvanced ? "Advanced" : "Settings", FIRMWARE_VERSION); // the firmware's version, with the date and time at the right
     const int rowH = 60, cardLine = 34;
-    int visible = min((int)SET_ROWS, (listBottom() - LIST_TOP - cardLine) / rowH);
+    const int rows = settingsCount(v.settingsAdvanced);
+    int visible = min(rows, (listBottom() - LIST_TOP - cardLine) / rowH);
     static int scrollTop = 0;
+    static bool scrollAdvanced = false;
+    if (scrollAdvanced != v.settingsAdvanced) { // the other list: from its top
+        scrollAdvanced = v.settingsAdvanced;
+        scrollTop = 0;
+    }
     int sel = max(0, v.selected);
     if (sel < scrollTop) scrollTop = sel;
     if (sel >= scrollTop + visible) scrollTop = sel - visible + 1;
-    scrollTop = constrain(scrollTop, 0, max(0, SET_ROWS - visible));
+    scrollTop = constrain(scrollTop, 0, max(0, rows - visible));
     for (int i = 0; i < visible; i++) {
         int r = scrollTop + i, y = LIST_TOP + i * rowH;
         bool isSelected = r == v.selected;
@@ -1530,13 +1564,16 @@ static void drawSettings(const ViewState &v) {
         const char *title;
         char detail[56];
         bool enabled;
-        settingsRowText((SettingsRow)r, v, title, detail, sizeof(detail), enabled);
-        drawText(MARGIN, y + 27, enabled ? &Bold22 : &Text22, title, fg);
-        drawText(MARGIN, y + 48, &Text17, detail, fg);
+        SettingsRow row = settingsRowAt(v.settingsAdvanced, r);
+        settingsRowText(row, v, title, detail, sizeof(detail), enabled);
+        canvas->drawXBitmap(MARGIN - 2, y + (rowH - ROW_ICON_SIZE) / 2, ROW_ICONS[row], ROW_ICON_SIZE, ROW_ICON_SIZE, fg);
+        const int tx = MARGIN + ROW_ICON_SIZE + 10;
+        drawText(tx, y + 27, enabled ? &Bold22 : &Text22, title, fg);
+        drawText(tx, y + 48, &Text17, detail, fg);
     }
 
     // More rows below: a small arrow at the right edge
-    if (scrollTop + visible < SET_ROWS) {
+    if (scrollTop + visible < rows) {
         int ay = LIST_TOP + visible * rowH - 6;
         canvas->fillTriangle(SW - MARGIN - 16, ay - 8, SW - MARGIN, ay - 8, SW - MARGIN - 8, ay, INK);
     }
@@ -2953,9 +2990,10 @@ static void drawFooter(const ViewState &v) {
         rocker[nr++] = {HINT_CLICK, "Leave (restarts)"};
         menuKeys = false;
     } else if (v.screen == SCREEN_SETTINGS) {
-        static const char *const presses[SET_ROWS] = {"Change", "Turn on or off", "Change", "Change", "Open", "Start", "Start", "Sync now", "Hide", "Start", "Start", "Format...", "How", "Reset..."};
+        // In the order of SettingsRow
+        static const char *const presses[SET_ROWS] = {"Change", "Turn on or off", "Change", "Change", "Open", "Start", "Start", "Sync now", "Hide", "Start", "Start", "Format...", "How", "Reset...", "Open"};
         rocker[nr++] = {HINT_UPDOWN, "Select"};
-        rocker[nr++] = {HINT_CLICK, v.selected == ROW_BACK ? "Back" : presses[v.selected]};
+        rocker[nr++] = {HINT_CLICK, v.selected == ROW_BACK ? "Back" : presses[settingsRowAt(v.settingsAdvanced, v.selected)]};
         rocker[nr++] = {HINT_HOLD_CLICK, "Hold: back"};
     } else if (v.screen == SCREEN_SPECTRUM) {
         if (playing) rocker[nr++] = {HINT_UPDOWN, "Up or down: speed"};
@@ -3450,6 +3488,7 @@ static void openSettings() {
     // A card put in since the start is found only when it is asked for, and
     // this is where one comes to format it or to open it over USB
     audioRecheckCard();
+    settingsAdvanced = false;
     showScreen(SCREEN_SETTINGS, 0);
 }
 
@@ -3458,6 +3497,7 @@ static void closeSettings() {
     // main list. Scheduled recordings in Settings has since made its Back
     // lead to Settings: put that right, or the two would lead to each other.
     if (menuFrom == SCREEN_SCHEDULE) scheduleFrom = SCREEN_LIST;
+    settingsAdvanced = false;
     showScreen(menuFrom, menuFromSelected);
 }
 
@@ -3746,7 +3786,7 @@ static void handleSchedule(ButtonEvent event) {
     case BTN_CLICK:
         // Setting a recording up needs the clock, and a new one needs room;
         // the first row says so when either is missing
-        if (selected == ROW_BACK) showScreen(scheduleFrom, scheduleFrom == SCREEN_SETTINGS ? SET_SCHEDULE : ROW_NEXT_SCHEDULED);
+        if (selected == ROW_BACK) showScreen(scheduleFrom, scheduleFrom == SCREEN_SETTINGS ? settingsPlace(SET_SCHEDULE) : ROW_NEXT_SCHEDULED);
         else if (clockValid() && selected > 0) openScheduleEdit(selected - 1);
         else if (clockValid() && scheduleCount() < MAX_SCHEDULES) openScheduleEdit(-1);
         break;
@@ -3755,7 +3795,7 @@ static void handleSchedule(ButtonEvent event) {
             unscheduleStart = s.start;
             openOverlay(OVERLAY_CONFIRM_UNSCHEDULE, 0);
         } else {
-            showScreen(scheduleFrom, scheduleFrom == SCREEN_SETTINGS ? SET_SCHEDULE : ROW_NEXT_SCHEDULED);
+            showScreen(scheduleFrom, scheduleFrom == SCREEN_SETTINGS ? settingsPlace(SET_SCHEDULE) : ROW_NEXT_SCHEDULED);
         }
         break;
     default:
@@ -3815,21 +3855,36 @@ static void handleReader(ButtonEvent event) {
     }
 }
 
+// Back: from the advanced rows to the row that led to them, from the main rows out of Settings
+static void leaveSettingsList() {
+    if (settingsAdvanced) {
+        settingsAdvanced = false;
+        showScreen(SCREEN_SETTINGS, settingsPlace(SET_ADVANCED));
+    } else {
+        closeSettings();
+    }
+}
+
 static void handleSettings(ButtonEvent event) {
     switch (event) {
     case BTN_UP: // wraps, like the menus: the last row is one press from Back
-        selected = selected > ROW_BACK ? selected - 1 : SET_ROWS - 1;
+        selected = selected > ROW_BACK ? selected - 1 : settingsCount(settingsAdvanced) - 1;
         break;
     case BTN_DOWN:
-        selected = selected < SET_ROWS - 1 ? selected + 1 : ROW_BACK;
+        selected = selected < settingsCount(settingsAdvanced) - 1 ? selected + 1 : ROW_BACK;
         break;
     case BTN_LONG_CLICK:
-        closeSettings();
+        leaveSettingsList();
         break;
     case BTN_CLICK:
-        switch (selected) {
-        case ROW_BACK:
-            closeSettings();
+        if (selected == ROW_BACK) {
+            leaveSettingsList();
+            break;
+        }
+        switch (settingsRowAt(settingsAdvanced, selected)) {
+        case SET_ADVANCED:
+            settingsAdvanced = true;
+            showScreen(SCREEN_SETTINGS, 0);
             break;
         case SET_SYNC:
             clockSyncNow();
@@ -3873,12 +3928,12 @@ static void handleSettings(ButtonEvent event) {
         }
         case SET_WEB:
         case SET_HOTSPOT:
-            transferRow = selected;
+            transferRow = settingsRowAt(settingsAdvanced, selected);
             // A clock sync has Wi-Fi for now (one starts by itself after the
             // battery was out): the screen says Connecting, and uiTick starts
             // the web interface when the sync has ended
             if (clockSyncing()) transferWaiting = true;
-            else transferStart(selected == SET_HOTSPOT);
+            else transferStart(transferRow == SET_HOTSPOT);
             showScreen(SCREEN_TRANSFER, 0);
             break;
         case SET_CARD_READER:
@@ -3926,7 +3981,7 @@ static const uint32_t TILT_CLICK_MS = 400;
 static void leaveTransfer() {
     transferWaiting = false;
     transferStop();
-    showScreen(SCREEN_SETTINGS, transferRow);
+    showScreen(SCREEN_SETTINGS, settingsPlace((SettingsRow)transferRow));
 }
 
 static void handleEvent(ButtonEvent event) {
@@ -4034,7 +4089,7 @@ static void handleEvent(ButtonEvent event) {
     case SCREEN_SCHEDULE_EDIT: handleScheduleEdit(event); break;
     case SCREEN_LIBRARY: handleLibrary(event); break;
     case SCREEN_UPDATE:
-        if (event == BTN_CLICK || event == BTN_LONG_CLICK) showScreen(SCREEN_SETTINGS, SET_UPDATE);
+        if (event == BTN_CLICK || event == BTN_LONG_CLICK) showScreen(SCREEN_SETTINGS, settingsPlace(SET_UPDATE));
         break;
     case SCREEN_READER: handleReader(event); break;
     case SCREEN_SPECTRUM:
@@ -4140,7 +4195,7 @@ void uiTick() {
             transferStart(transferRow == SET_HOTSPOT);
         }
     } else if (screen == SCREEN_TRANSFER && transferInfo().state == TRANSFER_OFF) {
-        showScreen(SCREEN_SETTINGS, transferRow); // stopped after 10 minutes unused
+        showScreen(SCREEN_SETTINGS, settingsPlace((SettingsRow)transferRow)); // stopped after 10 minutes unused
     }
 
     if (overlay != OVERLAY_NONE) {

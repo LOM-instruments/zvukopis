@@ -35,7 +35,7 @@ The screen keeps still while recording, because the panel's refresh interference
 
 **Mic gain** sets how much the microphone's signal is amplified, and you find it in Settings. *Auto* follows the loudness of the environment and is right for most things; a fixed value from 18 to 54 dB is better for a sound you know, such as a concert or a quiet night.
 
-After a recording is saved, Zvukopis **normalizes** it: the whole recording is made louder by one amount, so that its loudest point sits just below the loudest a file can hold (at -0.5 dBFS). A quiet recording is raised by 30 dB at most, because beyond that it would mostly be the microphone's own hiss. This happens by itself in the background, and you can record and listen meanwhile. It needs as much free room on the card as the recording takes. You can turn it off under *Normalize recordings* in Settings, and normalize a single moment from its menu.
+Zvukopis can **normalize** a recording once it is saved: the whole recording is made louder by one amount, so that its loudest point sits just below the loudest a file can hold (at -0.5 dBFS). A quiet recording is raised by 30 dB at most, because beyond that it would mostly be the microphone's own hiss. It happens in the background, and you can record and listen meanwhile. It needs as much free room on the card as the recording takes. This is off at first: you turn it on under *Normalize recordings* in Advanced settings, or you normalize a single moment from its menu.
 
 ## How Auto gain works
 
@@ -56,9 +56,9 @@ If Zvukopis is asleep in your pocket and you want to quickly start recording, ho
 
 To listen to a moment, move to it in the list and press the side switch in. It plays through the small speaker at the back of the device, and a playhead runs along the waveform. Press in again to stop.
 
-While it plays, hold the switch up or down and the speed changes like a tape reel: up is faster, down is slower, and past standstill the sound runs backwards. Let go and it eases back to normal, or, if you prefer, the speed stays where you left it and a tap of the switch brings it back. How far the speed can go (up to six times, or never above normal), how quickly it changes, and what happens when you let go are all set under *Varispeed* in Settings, on the device or on the web interface.
+While it plays, hold the switch up or down and the speed changes like a tape reel: up is faster, down is slower, and past standstill the sound runs backwards. Let go and it eases back to normal, or, if you prefer, the speed stays where you left it and a tap of the switch brings it back. How far the speed can go (up to six times, or never above normal), how quickly it changes, and what happens when you let go are all set under *Varispeed* in Advanced settings, on the device or on the web interface.
 
-You can also change the speed and the volume by tilting the device. While a moment plays, hold the Settings button and tilt: to the right the sound runs faster, to the left it slows down, stops and then runs backwards; tilted forward it gets louder, and tilted back it gets quieter. The way you hold the device when you press the button counts as the middle, and within ten degrees of it nothing changes. When you let go of the button, the volume returns to normal, and the speed behaves as it does after the switch. A short press of the Settings button still opens Settings. What each tilt does, which way round it works, how far you have to tilt and how loud it can get are set under *Tilt control* in Settings.
+You can also change the speed and the volume by tilting the device. While a moment plays, hold the Settings button and tilt: to the right the sound runs faster, to the left it slows down, stops and then runs backwards; tilted forward it gets louder, and tilted back it gets quieter. The way you hold the device when you press the button counts as the middle, and within ten degrees of it nothing changes. When you let go of the button, the volume returns to normal, and the speed behaves as it does after the switch. A short press of the Settings button still opens Settings. What each tilt does, which way round it works, how far you have to tilt and how loud it can get are set under *Tilt control* in Advanced settings.
 
 ## What else you can do with a moment
 
@@ -140,14 +140,15 @@ With the USB cable in a computer or a tablet, Settings > *USB microphone* turns 
 ## Settings, in order
 
 - **Mic gain.** Sets how much the microphone's signal is amplified: *Auto*, or a fixed value from 18 to 54 dB in steps of 6 dB. A low value suits loud sounds and a high one quiet sounds.
-- **Normalize recordings.** Turns the normalizing of new recordings on or off; it is on at first. Each new recording is then raised to -0.5 dBFS, by 30 dB at most.
-- **Varispeed.** Sets how the playback speed behaves when you hold the switch up or down: the top speed (1, 2, 3, 4 or 6 times; at 1 the sound never runs faster than normal, so the switch only slows it down and turns it backwards), the ramp (how quickly the speed changes) and whether letting go brings the speed back to normal or keeps it.
-- **Tilt control.** Sets what tilting the device does while you hold the Settings button during playback. Each press on a row moves it to its next value: what tilting sideways changes (the speed, the volume or nothing) and which way is faster or louder, the same for tilting forward or back, the angle at which the effect is whole (30, 45, 60 or 90 degrees), the curve (gentle at first, even, or quick at first) and the loudest volume (2, 4 or 8 times).
 - **Scheduled recordings.** Opens the list of the recordings that are planned; the clock has to be set for them. *Schedule a recording* adds one: you set its day, its time, its length and whether it happens once or every day. To change a value, press in on it, move the switch up or down (holding it goes faster) and press in again; when everything is right, choose *Save*. In the list, pressing in on a planned recording lets you change it, and holding in removes it; Zvukopis asks first. Recordings can also be scheduled on the web interface, where the time can be set to the second.
 - **Web interface.** Starts the web interface on your Wi-Fi network, so that a phone or a computer on the same network can open its page. When no known network is in range, it starts on its own hotspot instead.
 - **Web interface on own hotspot.** Starts the web interface on a network that Zvukopis makes itself, for places without Wi-Fi.
 - **Sync clock.** Sets the clock from the internet, over Wi-Fi. Zvukopis also does this by itself at start-up when its clock was lost (the battery was empty or unplugged) and it knows a Wi-Fi network. The time zone is Central European until you set another one, on the web interface or with the *Set the clock* button on the project page.
 - **Button guide.** Turns the hints at the bottom of the screens on or off. The hints say what the side switch and the two buttons do on the screen you are looking at.
+- **Advanced settings.** Opens three more settings, which most people never need to change. They are the next three in this list.
+- **Varispeed.** Sets how the playback speed behaves when you hold the switch up or down: the top speed (1, 2, 3, 4 or 6 times; at 1 the sound never runs faster than normal, so the switch only slows it down and turns it backwards), the ramp (how quickly the speed changes) and whether letting go brings the speed back to normal or keeps it.
+- **Tilt control.** Sets what tilting the device does while you hold the Settings button during playback. Each press on a row moves it to its next value: what tilting sideways changes (the speed, the volume or nothing) and which way is faster or louder, the same for tilting forward or back, the angle at which the effect is whole (30, 45, 60 or 90 degrees), the curve (gentle at first, even, or quick at first) and the loudest volume (2, 4 or 8 times).
+- **Normalize recordings.** Turns the normalizing of new recordings on or off; it is off at first. With it on, each new recording is raised to -0.5 dBFS, by 30 dB at most.
 - **USB card reader.** Turns Zvukopis into a card reader, so that the SD card appears as a drive on a computer connected with the USB cable.
 - **USB microphone.** Turns Zvukopis into a microphone for a computer or a tablet connected with the USB cable.
 - **Format SD card.** Formats the card as FAT32, which a card over 32 GB needs before Zvukopis can read it. Formatting erases everything on the card, so Zvukopis asks first.
@@ -165,6 +166,7 @@ Hold the side switch in, or press the Settings button again, to leave.
 - **A recording sounds faint or distorted.** The mic gain was probably fixed at a value too low for the sound (faint) or too high (distorted). Set it back to *Auto* in Settings.
 - **The whole screen flashes black and white.** That is the e-paper cleaning itself, see "The main screen". It is normal.
 - **The screen is slow in the cold.** Under about ten degrees Celsius a full change of the screen takes five seconds and more, and near freezing it may lag far behind. Recording carries on regardless, so give it time before pressing again. Also keep the screen out of direct sun and hot cars: the panel is made for temperatures up to 50 degrees Celsius.
+- **The screen is broken.** The screen can be replaced. Waveshare and its distributors sell it as a separate part, under the code 31738.
 
 ---
 

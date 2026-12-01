@@ -276,6 +276,7 @@ static void nap(uint32_t ms) {
     uint32_t start = millis();
     esp_light_sleep_start();
     wokeAt = millis();
+    clockResync(); // before the screen's minute and the schedule are worked out again
     esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_TIMER);
     buttonsWakeup(false);
     powerKeyWakeup(false);
@@ -386,6 +387,7 @@ static Wake sleepUntilWake() {
         uint32_t before = millis();
         esp_light_sleep_start();
         sleptMs += millis() - before;
+        clockResync(); // the schedule is then waited for by the RTC chip's time
         if (esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_TIMER) sleepWakesTimer++;
         else sleepWakesPin++;
         sleepAwakeMs += (millis() - start) - sleptMs - (sleepAwakeNoted);
@@ -703,6 +705,16 @@ void loop() {
             int number = Serial.parseInt();
             Serial.printf("[serial] deleting Moment %d\n", number);
             if (number > 0) audioDeleteNumber(number);
+            break;
+        }
+        case 'Y': { // test builds only. Y<ms>: moves the system clock, not the RTC chip, then sets it from the chip
+            int ms = Serial.parseInt();
+            timeval tv;
+            gettimeofday(&tv, nullptr);
+            int64_t us = (int64_t)tv.tv_sec * 1000000 + tv.tv_usec + (int64_t)ms * 1000;
+            tv = {(time_t)(us / 1000000), (suseconds_t)(us % 1000000)};
+            settimeofday(&tv, nullptr);
+            Serial.printf("[serial] system clock moved by %d ms; set back from the chip by %ld ms\n", ms, (long)clockResync());
             break;
         }
 #endif

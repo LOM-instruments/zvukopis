@@ -81,6 +81,25 @@ static bool rtcRead(time_t &out) {
 
 bool clockChipTime(time_t &out) { return rtcRead(out); }
 
+int32_t clockResync() {
+    time_t chip;
+    if (!valid || syncing || !rtcRead(chip)) return 0;
+    timeval tv;
+    gettimeofday(&tv, nullptr);
+    timeval to;
+    if (tv.tv_sec < chip) to = {chip, 0};
+    else if (tv.tv_sec > chip) to = {chip, 999999};
+    else return 0;
+    settimeofday(&to, nullptr);
+    int64_t moved = ((int64_t)to.tv_sec - tv.tv_sec) * 1000 + ((int32_t)to.tv_usec - (int32_t)tv.tv_usec) / 1000;
+    moved = max((int64_t)INT32_MIN, min((int64_t)INT32_MAX, moved));
+#ifndef CLOCK_RESYNC_LOG
+    if (moved >= 1000 || moved <= -1000)
+#endif
+        Serial.printf("[clock] set from the RTC chip: %ld ms\n", (long)moved);
+    return (int32_t)moved;
+}
+
 static bool rtcWrite(time_t now) {
     tm t;
     gmtime_r(&now, &t);

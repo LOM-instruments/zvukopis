@@ -21,6 +21,22 @@ LUCIDE_VERSION = "0.468.0"
 ICONS = [
     ("mic", 112, "IconMic"),
     ("wifi", 96, "IconWifi"),
+    # The rows of Settings, in the order of SettingsRow in src/ui.cpp
+    ("mic", 32, "IconRowGain"),
+    ("audio-waveform", 32, "IconRowNormalize"),
+    ("gauge", 32, "IconRowVarispeed"),
+    ("rotate-3d", 32, "IconRowTilt"),
+    ("calendar-clock", 32, "IconRowSchedule"),
+    ("wifi", 32, "IconRowWeb"),
+    ("router", 32, "IconRowHotspot"),
+    ("clock", 32, "IconRowSync"),
+    ("circle-help", 32, "IconRowGuide"),
+    ("hard-drive", 32, "IconRowCardReader"),
+    ("usb", 32, "IconRowUsbMic"),
+    ("eraser", 32, "IconRowFormat"),
+    ("download", 32, "IconRowUpdate"),
+    ("rotate-ccw", 32, "IconRowReset"),
+    ("sliders-horizontal", 32, "IconRowAdvanced"),
 ]
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))

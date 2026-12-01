@@ -547,7 +547,7 @@ static bool recheckCard() {
     return true;
 }
 
-static volatile bool autoNormalize = true; // every new recording is normalized once it is saved
+static volatile bool autoNormalize = false; // every new recording is normalized once it is saved (Settings; off unless turned on)
 static void normalizeAdd(int number, bool first = false);
 
 static bool cancelWanted = false; // discard what was recorded
@@ -1203,9 +1203,12 @@ static void updateSpeed() {
             }
         }
         if (target != 1 || loud != 1) tiltUsed = true;
-        volume += (loud - volume) * 0.25f;
+        // Half of the way in each chunk of 16 ms: the hand is followed within
+        // some 30 ms, and the step still glides across the chunk, so there is
+        // no click. A quarter (65 ms) was felt as a lag behind the hand.
+        volume += (loud - volume) * 0.5f;
         if (tiltSpeeds) {
-            s += (target - s) * 0.25f;
+            s += (target - s) * 0.5f;
             if (fabsf(target - s) < 0.002f) s = target;
             returning = false;
             restoreSpeed = false;
@@ -1462,7 +1465,7 @@ bool audioInit() {
     maxSpeedSetting = prefs.getInt("vmax", 3);
     rampSetting = constrain(prefs.getInt("vramp", RAMP_NORMAL), 0, RAMP_COUNT - 1);
     holdSetting = prefs.getInt("vhold", 0) != 0;
-    autoNormalize = prefs.getBool("autonorm", true);
+    autoNormalize = prefs.getBool("autonorm", false);
     {
         TiltSettings saved;
         if (prefs.getBytesLength("tilt") == sizeof(saved) && prefs.getBytes("tilt", &saved, sizeof(saved)) == sizeof(saved)) tiltSettings = saved;

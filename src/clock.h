@@ -33,6 +33,13 @@ bool clockValid(); // false until the RTC or NTP has given a plausible time
 // What the RTC chip says now, apart from the system clock that was set from it
 // at startup and has run by the processor's own count since: for comparing the two
 bool clockChipTime(time_t &out);
+// Brings the system clock back to the RTC chip's time, after a sleep. Asleep,
+// the processor counts time with its own slow oscillator, which was measured
+// to gain about 2 s an hour; the chip has a crystal. The chip tells whole
+// seconds only, so the system clock is moved just far enough to lie within
+// the chip's current second, and is left alone when it already does. Returns
+// by how many milliseconds it was moved (negative: set back).
+int32_t clockResync();
 // Sets the system clock and the RTC (serial 'T<unix time>', the web page).
 // False, and nothing changes, for a time before 2023 or after 2037
 // (CLOCK_EARLIEST, CLOCK_LATEST).

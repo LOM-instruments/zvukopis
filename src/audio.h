@@ -93,7 +93,7 @@ static const int NORMALIZE_PEAK = 30935; // -0.5 dBFS
 // codec's hiss at full level. Such a recording ends below the target.
 static const float NORMALIZE_MAX_BOOST = 31.623f; // 30 dB
 void audioNormalize(int index);
-// With this on, every new recording is normalized once it is saved. Kept in settings, on unless turned off.
+// With this on, every new recording is normalized once it is saved. Kept in settings, off unless turned on.
 void audioSetAutoNormalize(bool on);
 bool audioAutoNormalize();
 // The number of the moment being normalized, 0 for none, and how far it is, 0..1

@@ -18,7 +18,11 @@ static const uint8_t REG_WHO_AM_I = 0x00, REG_CTRL1 = 0x02, REG_CTRL2 = 0x03, RE
                      REG_CTRL7 = 0x08, REG_AX_L = 0x35;
 static const float G_PER_LSB = 1.0f / 8192;   // at +-4 g
 static const float DPS_PER_LSB = 1.0f / 32;   // at +-1024 degrees per second
-static const uint32_t PERIOD_MS = 10;
+// Read 250 times a second. The sensor makes a new reading 448 times a second,
+// so each read finds a fresh one; the bus (100 kHz, shared with the power chip
+// and the codec) is busy with it for about 1.6 ms of every 4
+static const uint32_t PERIOD_MS = 4;
+static const int STILL_READINGS = 125; // half a second of them
 static const uint32_t SETTLE_MS = 300; // the gyroscope's first readings after waking are not readings yet
 
 static int address = -1;
@@ -46,9 +50,9 @@ static bool readRegs(uint8_t reg, uint8_t *out, uint8_t len) {
 
 static bool wake() {
     return writeReg(REG_CTRL1, 0x40)    // registers counted on by themselves, low byte first, oscillator on
-           && writeReg(REG_CTRL2, 0x16) // accelerometer: +-4 g, 112 readings a second
-           && writeReg(REG_CTRL3, 0x66) // gyroscope: +-1024 degrees per second, 112 a second
-           && writeReg(REG_CTRL5, 0x77) // both smoothed in the sensor, to about 15 Hz
+           && writeReg(REG_CTRL2, 0x14) // accelerometer: +-4 g, 448 readings a second
+           && writeReg(REG_CTRL3, 0x64) // gyroscope: +-1024 degrees per second, 448 a second
+           && writeReg(REG_CTRL5, 0x77) // both smoothed in the sensor, to about 60 Hz (an eighth of the rate): at 112 a second that was 15 Hz, and felt as a lag
            && writeReg(REG_CTRL7, 0x03); // both on
 }
 
@@ -81,8 +85,8 @@ struct Turn {
         if (g[k] < stillMin) stillMin = g[k];
         if (g[k] > stillMax) stillMax = g[k];
         stillSum += g[k];
-        if (stillMax - stillMin > 1.0f) stillCount = 0, stillSum = 0;
-        else if (++stillCount >= 50) {
+        if (stillMax - stillMin > 1.5f) stillCount = 0, stillSum = 0; // the wider band lets more of the sensor's own noise through
+        else if (++stillCount >= STILL_READINGS) {
             filter.bias = stillSum / stillCount;
             stillCount = 0, stillSum = 0;
         }
@@ -109,8 +113,10 @@ static void motionTask(void *) {
             turnNow[t] = 0;
         }
         uint32_t startedAt = millis(), last = micros();
+        TickType_t tick = xTaskGetTickCount();
         while (wanted) {
-            vTaskDelay(pdMS_TO_TICKS(PERIOD_MS));
+            // Counted from the last wake-up, so the time a reading takes does not stretch the period.
+            vTaskDelayUntil(&tick, pdMS_TO_TICKS(PERIOD_MS));
             uint8_t raw[12];
             uint32_t now = micros();
             if (!readRegs(REG_AX_L, raw, sizeof(raw))) {
