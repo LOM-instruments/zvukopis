@@ -379,3 +379,16 @@ void epdPowerOff() {
     PmuAccess access;
     pmu.disableALDO3();
 }
+
+bool audioRailsPower(bool on) {
+    if (!pmuReady) return false;
+    PmuAccess access;
+    if (on) {
+        pmu.enableALDO1();
+        pmu.enableALDO2();
+    } else {
+        pmu.disableALDO1();
+        pmu.disableALDO2();
+    }
+    return pmu.isEnableALDO1() == on && pmu.isEnableALDO2() == on;
+}

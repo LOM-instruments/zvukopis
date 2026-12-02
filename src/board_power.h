@@ -16,6 +16,11 @@ bool boardPowerInit();
 void sensorsSleep();
 void epdPowerOn();
 void epdPowerOff();
+// The audio rails, ALDO1 and ALDO2 (the microphone and the codec's analog
+// side). On from start-up; the sleep experiment switches them off to see what
+// they cost. Only with the codec off (audioAsleep()): it is set up afresh the
+// next time it is used. Returns whether both rails are then as asked.
+bool audioRailsPower(bool on);
 
 // 0-100, or -1 without a battery. On battery and in the cold this is the
 // gauge's reading steadied (see batterySteady in board_power.cpp): a cold

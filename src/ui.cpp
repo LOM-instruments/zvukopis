@@ -1579,7 +1579,8 @@ static void drawSettings(const ViewState &v) {
     }
     if (scrollTop > 0) canvas->fillTriangle(SW - MARGIN - 16, LIST_TOP + 2, SW - MARGIN, LIST_TOP + 2, SW - MARGIN - 8, LIST_TOP - 6, INK);
 
-    // Card and memory
+    // Card and memory, under the main list only
+    if (v.settingsAdvanced) return;
     int y = LIST_TOP + visible * rowH + 30;
     char buf[64], total[16], free[16];
     if (v.sdCard) {

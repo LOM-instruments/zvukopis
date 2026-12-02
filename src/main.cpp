@@ -51,6 +51,8 @@ RTC_NOINIT_ATTR static int32_t sleepStartPercent, sleepEndPercent, sleepStartTen
 // chip's core powered down in light sleep. 3: the chip's deep sleep, which
 // lasts until the rocker is pressed or USB power is found (looked for every
 // 20 minutes); the firmware restarts after it.
+// 4: the audio rails off (the microphone and the codec's analog side); never
+// reached by counting up, only by -DSLEEP_EXPERIMENT_OTHER=4.
 struct SleepSample {
     uint16_t minute, millivolts;
     int16_t tenthsC;
@@ -62,6 +64,10 @@ static const uint32_t DEEP_STEP_MIN = 20;
 RTC_NOINIT_ATTR static SleepSample sleepSamples[SLEEP_SAMPLES_MAX];
 RTC_NOINIT_ATTR static uint32_t sleepSampleCount, sleepRestoreMs, sleepDeep, sleepDeepMinute, sleepWifiMode, sleepTrace;
 // -DSLEEP_EXPERIMENT_FIRST=2 starts at that stage instead of at 0
+// With -DSLEEP_EXPERIMENT_ALTERNATE=minutes, the stage that takes turns with stage 0
+#ifndef SLEEP_EXPERIMENT_OTHER
+#define SLEEP_EXPERIMENT_OTHER 2
+#endif
 #ifndef SLEEP_EXPERIMENT_FIRST
 #define SLEEP_EXPERIMENT_FIRST 0
 #endif
@@ -77,6 +83,11 @@ struct SleepWake {
 static const int SLEEP_WAKES_MAX = 150; // every tenth one by the timer and each one by a pin: the memory that survives a restart is 8 KB
 RTC_NOINIT_ATTR static SleepWake sleepWakes[SLEEP_WAKES_MAX];
 RTC_NOINIT_ATTR static uint32_t sleepWakeCount;
+// A log of half an hour or more is kept until a start-up has printed it: a
+// later sleep, such as a short one after the device was woken to try it, is
+// then not noted, where it used to wipe the night's log
+RTC_NOINIT_ATTR static uint32_t sleepLogPrinted;
+static bool sleepLogKept = false;
 
 static void sleepStageApply(int stage) {
     static int applied = 0;
@@ -96,6 +107,12 @@ static void sleepStageApply(int stage) {
         digitalWrite(EPD_DC_PIN, LOW);
         epdPowerOff();
     }
+    if (applied == 4) {
+        bool ok = audioRailsPower(true);
+        delay(20); // the rails up before anything asks the codec
+        if (!ok) Serial.println("[experiment] the audio rails did not come back on");
+    }
+    if (stage == 4 && !audioRailsPower(false)) Serial.println("[experiment] the audio rails did not go off");
     if (stage == 2) {
         esp_err_t err = esp_sleep_cpu_pd_low_init(true);
         if (err == ESP_OK) err = esp_sleep_pd_config(ESP_PD_DOMAIN_CPU, ESP_PD_OPTION_OFF);
@@ -105,7 +122,7 @@ static void sleepStageApply(int stage) {
 }
 
 static void sleepSampleNote(uint32_t minute, int stage) {
-    if (sleepSampleCount >= (uint32_t)SLEEP_SAMPLES_MAX) return;
+    if (sleepLogKept || sleepSampleCount >= (uint32_t)SLEEP_SAMPLES_MAX) return;
     float c = boardTemperature();
     sleepSamples[sleepSampleCount++] = {(uint16_t)minute, (uint16_t)batteryMillivolts(),
                                         (int16_t)(isnan(c) ? -9999 : lroundf(c * 10)), (uint8_t)stage,
@@ -372,8 +389,13 @@ static Wake sleepUntilWake() {
     uint32_t sampledMinute = 0;
     time_t startClock = time(nullptr), startChip = 0;
     bool chipRead = clockChipTime(startChip);
-    sleepWakeCount = 0;
-    sleepSampleCount = 0;
+    sleepLogKept = sleepLogPrinted != 1 && sleepSampleCount > 0 && sleepSampleCount <= (uint32_t)SLEEP_SAMPLES_MAX
+                   && sleepSamples[sleepSampleCount - 1].minute >= 30;
+    if (!sleepLogKept) {
+        sleepWakeCount = 0;
+        sleepSampleCount = 0;
+        sleepLogPrinted = 0;
+    }
     sleepWifiMode = (uint32_t)WiFi.getMode();
     sleepSampleNote(0, 0);
 #endif
@@ -401,7 +423,7 @@ static Wake sleepUntilWake() {
         // hold of PWR on an empty battery gets the page that says so.
 #ifdef SLEEP_EXPERIMENT
         static uint32_t wakeIndex = 0;
-        if (sleepWakeCount < (uint32_t)SLEEP_WAKES_MAX && (esp_sleep_get_wakeup_cause() != ESP_SLEEP_WAKEUP_TIMER || wakeIndex++ % 10 == 0)) {
+        if (!sleepLogKept && sleepWakeCount < (uint32_t)SLEEP_WAKES_MAX && (esp_sleep_get_wakeup_cause() != ESP_SLEEP_WAKEUP_TIMER || wakeIndex++ % 10 == 0)) {
             time_t chip = 0;
             int32_t byChip = chipRead && clockChipTime(chip) ? (int32_t)(chip - startChip) : -1;
             sleepWakes[sleepWakeCount++] = {(uint32_t)(time(nullptr) - startClock), (millis() - start) / 1000, byChip,
@@ -413,7 +435,7 @@ static Wake sleepUntilWake() {
             // The sleep as it is and the one with the core powered down, turn
             // about, so many minutes each: the two are then compared at the
             // same charge and in the same room, hour against hour
-            int now = (minute / (SLEEP_EXPERIMENT_ALTERNATE)) % 2 ? 2 : 0;
+            int now = (minute / (SLEEP_EXPERIMENT_ALTERNATE)) % 2 ? (SLEEP_EXPERIMENT_OTHER) : 0;
 #else
             int now = min(3, SLEEP_EXPERIMENT_FIRST + (int)(minute / (SLEEP_EXPERIMENT)));
 #endif
@@ -630,6 +652,7 @@ void setup() {
 #ifdef SLEEP_EXPERIMENT
     if (esp_reset_reason() == ESP_RST_POWERON || sleepSampleCount > (uint32_t)SLEEP_SAMPLES_MAX) sleepSampleCount = 0;
     Serial.printf("[experiment] bench trace 0x%lx\n", sleepTrace);
+    sleepLogPrinted = 1; // below; the next sleep starts a new log
     if (sleepSampleCount) {
         Serial.printf("[experiment] %lu samples, %d min per stage, Wi-Fi mode %lu at the start, back from a stage in %lu ms\n",
                       sleepSampleCount, (int)(SLEEP_EXPERIMENT), sleepWifiMode, sleepRestoreMs);
@@ -734,9 +757,9 @@ void loop() {
         }
         case 'P': printPowerStats(); break;
 #ifdef SLEEP_EXPERIMENT
-        case 'x': // stages 1 and 2, each with a three-second light sleep, here on the bench (drops USB)
+        case 'x': // stages 4, 2 and 1, each with a three-second light sleep, here on the bench (drops USB)
             sleepTrace = 0x100;
-            for (int stage = 2; stage >= 1; stage--) {
+            for (int stage : {4, 2, 1}) {
                 sleepStageApply(stage);
                 sleepTrace = 0x100 + stage * 16 + 1; // applied
                 nap(3000);
