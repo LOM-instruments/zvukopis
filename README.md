@@ -123,7 +123,7 @@ What you need:
   newest; every version is listed in that folder) on an ordinary FDM printer
   or a resin printer. The project page shows it in 3D.
 - Four countersunk M2.5×6 bolts, hex (Allen) or Torx, and the key that fits
-  them. They go through the case into the board's standoffs.
+  them. They go through the case into the board's standoffs. The bolts LOM supplies with its case are stainless steel (A2) with a Torx head, ISO 14581 (also sold as DIN 7991 TX), and need a T8 screwdriver.
 - Thin double-sided acrylic tape, for attaching the battery to the case.
 - A microSD card and a USB-C cable.
 
