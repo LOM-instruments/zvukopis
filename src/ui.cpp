@@ -177,6 +177,12 @@ static const int SCALE_COUNT = 3;
 static_assert(SCALE_ZOOMS[SCALE_COUNT - 1] == SPECTRUM_LEVELS_ZOOM, "the ink levels are taken from what the narrowest scale shows");
 static volatile int spectrumScale = 0; // index into SCALE_ZOOMS
 static volatile bool showGuide = true; // the hints under the line at the bottom; NVS "guide"
+// The sleep screen introduces the device, in place of a quote, until it has
+// been woken once: for someone who is handed one asleep. NVS "woken"; Reset
+// in Settings clears it with the rest, and the introduction is back.
+static volatile bool wokenOnce = false;
+static volatile bool sleepIntro = false; // this sleep's screen is the introduction
+static const char *const GUIDE_URL = "https://zvukopis.lom.audio/guide";
 static volatile bool quickRecordScreen = false; // see uiQuickRecordScreen
 // Contrast, in four levels. In the spectrogram the ink goes by two levels of
 // the picture itself, not by its single loudest point (a whistle or a knock
@@ -490,6 +496,7 @@ struct ViewState {
     int spectrumContrast;
     int spectrumScale;
     bool guide;
+    bool sleepIntro;
     bool settingsAdvanced;
     bool quickRecord; // the recording screen shown ahead of a quick recording
     int libraryCount;
@@ -597,6 +604,7 @@ static ViewState currentView() {
     v.spectrumContrast = spectrumContrast;
     v.spectrumScale = spectrumScale;
     v.guide = showGuide;
+    v.sleepIntro = sleepIntro;
     v.settingsAdvanced = settingsAdvanced;
     v.quickRecord = quickRecordScreen;
     v.libraryCount = libraryCount();
@@ -2886,13 +2894,33 @@ static void drawSleepScreen(const ViewState &v) {
     // and the rocker itself: holding it in records at once. Both are part of
     // the button guide, so they go with it.
     const int py = LIST_TOP + 4, ry = LIST_TOP + 48;
-    if (v.guide) {
+    const bool pointers = v.guide || v.sleepIntro; // the introduction always says how to wake
+    if (pointers) {
         canvas->fillRect(SW - 30, py - 2, 16, 5, INK);
         canvas->fillTriangle(SW - 14, py - 8, SW - 14, py + 8, SW - 4, py, INK);
         drawTextRight(SW - 42, py + 8, &Text22, "Hold 1 s to wake", INK);
         canvas->fillRect(14, ry - 2, 16, 5, INK);
         canvas->fillTriangle(14, ry - 8, 14, ry + 8, 4, ry, INK);
         drawText(42, ry + 8, &Text22, "Hold in to record", INK);
+    }
+
+    const int top = pointers ? ry + 30 : LIST_TOP + 36, bottom = SH - 36, width = SW - 2 * MARGIN; // below both pointers
+    if (v.sleepIntro) {
+        // What it is, how to wake it, where its guide is; the sentences are the guide's own
+        int y = drawWrapped(MARGIN, top + 40, width, 36, &Bold27, "Zvukopis is a pocket recorder for sonic moments.", true, false);
+        y = drawWrapped(MARGIN, y + 8, width, 30, &Text22,
+                        "A moment is a recording: the sound of here and now, kept with its time, a waveform and a tag.", true, false);
+        y = drawWrapped(MARGIN, y + 16, width, 30, &Text22,
+                        "Hold the Sleep button for a second to wake Zvukopis up. It is the small button on the right side, marked with a moon icon.", true, false);
+        y = drawWrapped(MARGIN, y + 16, width, 30, &Text22,
+                        "The user guide is in the library: move up from New recording to the book button and press in.", true, false);
+        // The guide's page on the web: the code at the left, its address beside it
+        const int qrSize = min(150, bottom - (y - 8));
+        const int qrY = bottom - qrSize, tx = MARGIN + qrSize + 20;
+        drawQr(GUIDE_URL, MARGIN, qrY, qrSize);
+        int ty = drawWrapped(tx, qrY + 28, SW - MARGIN - tx, 30, &Text22, "The guide with pictures is on the web:", true, false);
+        drawWrapped(tx, ty + 6, SW - MARGIN - tx, 30, &Bold22, "zvukopis.lom.audio /guide", true, false);
+        return;
     }
 
     // "Pauline Oliveros, Deep Listening" -> author, then the work below
@@ -2907,7 +2935,6 @@ static void drawSleepScreen(const ViewState &v) {
         while (*work == ' ') work++;
     }
 
-    const int top = v.guide ? ry + 30 : LIST_TOP + 36, bottom = SH - 36, width = SW - 2 * MARGIN; // below both pointers
     struct Size {
         const GFXfont *font;
         int lineHeight;
@@ -3304,6 +3331,7 @@ void uiStart() {
         Preferences prefs;
         prefs.begin("zvukopis", true);
         showGuide = prefs.getBool("guide", true);
+        wokenOnce = prefs.getBool("woken", false);
         spectrumScale = min((int)prefs.getUChar("scale", 0), SCALE_COUNT - 1);
         prefs.end();
     }
@@ -4318,6 +4346,10 @@ void uiShowBatteryEmpty() {
 
 void uiShowSleepScreen(bool on) {
     if (on) {
+        sleepIntro = !wokenOnce;
+#ifdef SLEEP_INTRO_ALWAYS // a test build, for looking at the page
+        sleepIntro = true;
+#endif
         bool own = libraryPickQuote(sleepQuote, sizeof(sleepQuote), sleepQuoteSource, sizeof(sleepQuoteSource));
         Serial.printf("[sleep] quote from %s\n", own ? "quotes.md" : "the built-in ones");
         if (!own) {
@@ -4337,6 +4369,13 @@ void uiShowSleepScreen(bool on) {
     }
     sleeping = on;
     if (!on) {
+        if (!wokenOnce) { // woken for the first time: quotes from the next sleep on
+            wokenOnce = true;
+            Preferences prefs;
+            prefs.begin("zvukopis", false);
+            prefs.putBool("woken", true);
+            prefs.end();
+        }
         wokeUpAt = lastActivity = millis(); // a full idle period again after waking
         return; // waking happens in the background
     }

@@ -82,7 +82,7 @@ Headings, paragraphs, quotations, lists, italics and bold are laid out; the text
 
 ## Your own quotes
 
-The quote on the sleep screen comes from a file that you can change, so that Zvukopis shows the words you want to be reminded of. The file is called `quotes.md` and lies in the `/doc/` folder on the card, next to your other documents. Zvukopis writes it there the first time, with the quotes by Pauline Oliveros that it comes with.
+The quote on the sleep screen comes from a file that you can change, so that Zvukopis shows the words you want to be reminded of. The file is called `quotes.md` and lies in the `/doc/` folder on the card, next to your other documents. Zvukopis writes it there the first time, with the quotes by Pauline Oliveros that it comes with. A Zvukopis that has never been woken shows a short introduction instead of the quote, with a link to this guide. After the first wake it shows quotes, and *Reset settings* brings the introduction back.
 
 1. Get to the file. Either take the card out and put it in a computer, or connect Zvukopis with the USB cable and choose *USB card reader* in Settings. Open `doc/quotes.md` in any plain text editor.
 2. Write your quotes. Every paragraph is one quote, and paragraphs are separated by an empty line. If you want a name under a quote, add a line that begins with two dashes. What follows a comma in that line is set smaller, which suits the title of a book.
