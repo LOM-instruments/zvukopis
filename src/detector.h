@@ -69,8 +69,9 @@ struct Detector {
     // With auto gain this follows what is heard, and only that: the loudest
     // part comes out near HET_PEAK. Down at once, up again slowly, so that
     // calls that follow each other keep their own loudness, and only so far,
-    // or silence would be all hiss.
-    static constexpr float HET_PEAK = 10000, HET_BOOST_MIN = 0.5f, HET_BOOST_MAX = 128;
+    // or silence would be all hiss and the speaker would be heard back: at
+    // 128 it howled at times.
+    static constexpr float HET_PEAK = 10000, HET_BOOST_MIN = 0.5f, HET_BOOST_MAX = 64;
     static constexpr float HET_HOLD = 0.4f, HET_CLIMB = 12; // seconds, then dB per second
     static const int PART = 32; // samples at a time
     // Time stretching: a caught piece is played with its peak near this

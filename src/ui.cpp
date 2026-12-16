@@ -2589,9 +2589,7 @@ static void drawDetector(const ViewState &v) {
         canvas->fillRect(at(v.detectorKHz) - 2, y - 10, 5, barH + 10, INK);
         y = textY;
         if (v.detectorRecording) return drawDetectorRecording(y + 56);
-        y = drawWrapped(MARGIN, y, width, 30, &Text22, "Move the switch up or down to change the frequency, hold it to move faster.", true, false) + 14;
-        snprintf(text, sizeof(text), "It works like tuning a radio. You hear sounds between %d and %d kHz, moved down to where our ears can follow: "
-                 "a sound at %d kHz is heard as a tone of 2 kHz.",
+        snprintf(text, sizeof(text), "It works like tuning a radio: you hear the sounds between %d and %d kHz. A sound at %d kHz is heard as a tone of 2 kHz.",
                  v.detectorKHz - DETECT_REACH_KHZ, min(v.detectorKHz + DETECT_REACH_KHZ, high), v.detectorKHz + 2);
     } else {
         drawTextCentered(cx, y, &Bold27, "slower and lower", INK);
@@ -2601,14 +2599,18 @@ static void drawDetector(const ViewState &v) {
         int tenths = (400 + v.detectorSlower / 2) / v.detectorSlower;
         if (tenths % 10) snprintf(tone, sizeof(tone), "%d.%d", tenths / 10, tenths % 10);
         else snprintf(tone, sizeof(tone), "%d", tenths / 10);
-        y = drawWrapped(MARGIN, y, width, 30, &Text22, "Move the switch up or down to change how many times slower.", true, false) + 14;
         snprintf(text, sizeof(text), "A sound above %d kHz is caught and played back %d times slower. A tone of 40 kHz is heard at %s kHz.",
                  DETECT_FLOOR_KHZ, v.detectorSlower, tone);
     }
-    y = drawWrapped(MARGIN, y, width, 30, &Text22, text, true, false) + 14;
-    if (v.guide) return; // it says the rest
-    drawWrapped(MARGIN, y, width, 30, &Text22, tuning ? "The Settings button switches to time stretching. Hold the switch in to leave."
-                                                             : "The Settings button switches to heterodyne. Hold the switch in to leave.", true, false);
+    // What it is for, how it works, then what to press
+    auto paragraph = [&](const char *words) { y = drawWrapped(MARGIN, y, width, 30, &Text22, words, true, false) + 14; };
+    paragraph("This mode allows you to hear ultrasound: frequencies beyond our hearing threshold.");
+    paragraph(text);
+    if (v.guide) return; // it says the rest, and takes the room
+    paragraph(tuning ? "Move the switch up or down to change the frequency, hold it to move faster."
+                     : "Move the switch up or down to change how many times slower.");
+    paragraph(tuning ? "The Settings button switches to time stretching. Hold the switch in to leave."
+                     : "The Settings button switches to heterodyne. Hold the switch in to leave.");
 }
 
 // How to update: the project page, as a QR code and three steps
