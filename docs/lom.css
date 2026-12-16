@@ -94,8 +94,8 @@ pre code { border: 0; padding: 0; background: none; }
 .hand .panel { position: absolute; left: 34.5333%; top: 19.6%; width: 31.8667%; height: 52.2667%; mix-blend-mode: multiply; }
 .cell.photo .panel img { position: absolute; left: 0; top: 0; object-fit: fill; }
 .hand input:checked ~ .panel img { animation-play-state: paused; }
-.panel img + img { opacity: 0; animation: screen 32.6s linear infinite; }
-@keyframes screen { 0% { opacity: 0; } 0.9202% { opacity: 1; } 8.2822% { opacity: 1; } 9.2025%, 100% { opacity: 0; } }
+.panel img + img { opacity: 0; animation: screen 34.8s linear infinite; }
+@keyframes screen { 0% { opacity: 0; } 0.8621% { opacity: 1; } 7.7586% { opacity: 1; } 8.6207%, 100% { opacity: 0; } }
 .panel img:nth-child(2) { animation-delay: 1.8s; }
 .panel img:nth-child(3) { animation-delay: 3.6s; }
 .panel img:nth-child(4) { animation-delay: 5.3s; }
@@ -112,6 +112,7 @@ pre code { border: 0; padding: 0; background: none; }
 .panel img:nth-child(15) { animation-delay: 25.8s; }
 .panel img:nth-child(16) { animation-delay: 27.4s; }
 .panel img:nth-child(17) { animation-delay: 29.6s; }
+.panel img:nth-child(18) { animation-delay: 31.8s; }
 @media (prefers-reduced-motion: reduce) { .panel img + img { animation: none; } }
 /* Should the text beside the photo ever stand taller than it, the photo's dark backdrop goes on below */
 .band.hero .cell.photo { background: #101010; }
