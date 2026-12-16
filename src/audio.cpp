@@ -8,6 +8,7 @@
 #include <math.h>
 
 #include "clock.h"
+#include "detector.h"
 #include "es8311.h"
 #include "storage.h"
 #include "usbmic.h"
@@ -87,6 +88,8 @@ enum CommandType : uint8_t {
     CMD_USB_MIC,
     CMD_RECHECK_CARD,
     CMD_NORMALIZE,
+    CMD_DETECTOR, // arg 1: start, 0: stop
+    CMD_DETECTOR_RECORD, // the same, for the recording of what it plays
     CMD_RESUME, // awake again: nothing to do but to look at what was put off for the sleep
 };
 
@@ -313,6 +316,11 @@ static size_t recordableSamples() {
     return (size_t)min((uint64_t)ram, samplesLeft());
 }
 
+// The recording in hand is of the ultrasound mode, made of what it plays
+static volatile bool detectorRecording = false;
+static volatile int detectorGainSetting = GAIN_AUTO;
+static bool recordingAutoGain() { return (detectorRecording ? (int)detectorGainSetting : (int)gainSetting) == GAIN_AUTO; }
+
 static bool fileRefused = false; // by prepareRecording: there is a card, but it gave no file
 static bool freshStart = false;  // a recording was set up since the audio task last looked
 
@@ -354,7 +362,8 @@ static bool prepareRecording(uint32_t seconds) {
     streamMoment.number = nextMomentNumber;
     streamMoment.sampleRate = SAMPLE_RATE;
     streamMoment.micGainDb = gainNow;
-    streamMoment.micGainAuto = gainSetting == GAIN_AUTO;
+    streamMoment.micGainAuto = recordingAutoGain();
+    streamMoment.ultrasonic = detectorRecording;
     if (clockValid()) {
         timeval tv;
         gettimeofday(&tv, nullptr);
@@ -385,8 +394,7 @@ static void dropBacklog() {
 }
 
 // False when there is no room, or nothing to record into
-static bool startRecording(uint32_t seconds) {
-    if (fineTargetHalfDb > (int)ceilf(fineHalfDb)) setFine((int)ceilf(fineHalfDb), false); // a climb in progress holds
+static bool setUpRecording(uint32_t seconds) {
     if (!prepareRecording(seconds)) {
         // A card that gives no file may have been taken out and put back,
         // which only asking it shows. Mounted afresh, it takes the recording
@@ -401,6 +409,12 @@ static bool startRecording(uint32_t seconds) {
     agcQuietChunks = agcChanges = 0;
     recordStartedAt = 0; // set when the first sample arrives
     recordStartedMs = 0;
+    return true;
+}
+
+static bool startRecording(uint32_t seconds) {
+    if (fineTargetHalfDb > (int)ceilf(fineHalfDb)) setFine((int)ceilf(fineHalfDb), false); // a climb in progress holds
+    if (!setUpRecording(seconds)) return false;
     dropBacklog();
     freshStart = true;
     Serial.printf("Recording started at %lu ms\n", millis());
@@ -560,7 +574,7 @@ static void finishRecording() {
         uint32_t start = millis();
         Moment moment = streamMoment;
         moment.micGainDb = gainNow;
-        moment.micGainAuto = gainSetting == GAIN_AUTO;
+        moment.micGainAuto = recordingAutoGain();
         analyseEnvelope(moment, length);
         bool ok = storageStreamEnd(moment); // sets length and dataOffset; false when nothing of it is on the card
         bool cardFailed = storageStreamFailed();
@@ -589,7 +603,7 @@ static void finishRecording() {
             state = AUDIO_IDLE;
             Serial.printf("Saved Moment %d to SD card as %s/%s in %lu ms: %.2f s, playback gain %.1fx, mic gain %d dB%s, %u KB RAM free\n",
                           moment.number, moment.folder, moment.fileName, millis() - start, (float)moment.length / SAMPLE_RATE,
-                          moment.gain, gainNow, gainSetting == GAIN_AUTO ? (agcChanges ? " (auto, adjusted)" : " (auto)") : "",
+                          moment.gain, gainNow, recordingAutoGain() ? (agcChanges ? " (auto, adjusted)" : " (auto)") : "",
                           (unsigned)(heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024));
             if (cardFailed) {
                 Serial.println("[audio] the SD card stopped taking the recording: it ends there, and what was written is kept");
@@ -618,7 +632,8 @@ static void finishRecording() {
     moment.startMs = recordStartedMs;
     moment.length = length;
     moment.micGainDb = gainNow;
-    moment.micGainAuto = gainSetting == GAIN_AUTO;
+    moment.micGainAuto = recordingAutoGain();
+    moment.ultrasonic = detectorRecording;
     if (autoNormalize) { // still in memory: scaled before it is saved anywhere
         int peak = 0;
         for (size_t i = 0; i < length; i++) peak = max(peak, abs((int)scratch[i]));
@@ -658,7 +673,41 @@ static void finishRecording() {
                   moment.number, onCard ? "to SD card as " : "in memory", onCard ? moment.folder : "", onCard ? "/" : "",
                   moment.fileName, millis() - start,
                   (float)length / SAMPLE_RATE, moment.gain, gainNow,
-                  gainSetting == GAIN_AUTO ? (agcChanges ? " (auto, adjusted)" : " (auto)") : "");
+                  recordingAutoGain() ? (agcChanges ? " (auto, adjusted)" : " (auto)") : "");
+}
+
+// A chunk's left channel into the recording; returns how much of it there was room for
+static size_t takeSamples(const int16_t *stereo, size_t frames) {
+    size_t n = min(frames, recordLimit - scratchLength);
+    if (scratchLength == 0 && n > 0 && clockValid()) {
+        // The chunk just read ends about now; its first kept sample came earlier
+        timeval tv;
+        gettimeofday(&tv, nullptr);
+        int64_t us = (int64_t)tv.tv_sec * 1000000 + tv.tv_usec - (int64_t)frames * 1000000 / SAMPLE_RATE;
+        recordStartedAt = us / 1000000;
+        recordStartedMs = us / 1000 % 1000;
+        if (streamMoment.recordedAt) { // a file on the card, named by the clock a moment ago: it gets the exact time at its end
+            streamMoment.recordedAt = recordStartedAt;
+            streamMoment.startMs = recordStartedMs;
+        }
+    }
+    if (streamingRecord) {
+        static int16_t mono[CHUNK_FRAMES];
+        int chunkPeak = 0;
+        for (size_t i = 0; i < n; i++) {
+            mono[i] = stereo[2 * i]; // ES8311 ADC is on the left slot
+            chunkPeak = max(chunkPeak, abs((int)mono[i]));
+        }
+        storageStreamWrite(mono, n);
+        size_t entry = scratchLength / CHUNK_FRAMES / envelopeChunks;
+        envelope[entry] = max(envelope[entry], (uint16_t)chunkPeak);
+    } else {
+        for (size_t i = 0; i < n; i++) {
+            scratch[scratchLength + i] = stereo[2 * i]; // ES8311 ADC is on the left slot
+        }
+    }
+    scratchLength += n;
+    return n;
 }
 
 static void startPlayback(int index) {
@@ -830,6 +879,141 @@ static void selfTestChunk(const int16_t *in, int16_t *out, size_t frames) {
     }
 }
 
+// Ultrasound (detector.h). It has a gain setting of its own. With auto gain
+// the detector evens out what is heard, from the ultrasound alone, so that
+// speech nearby doesn't turn the bats down. The codec stays at this gain,
+// and is only turned down while any sound at all comes near clipping, which
+// would itself make ultrasound that isn't there.
+static const int DETECTOR_GAIN_DB = 42;
+static int detectorQuietChunks = 0, detectorStepLeft = 0; // chunks; the second until a change of gain has passed
+static const int DETECTOR_STEP_CHUNKS = 5;
+static Detector *detector = nullptr;
+static int16_t *detectorRing = nullptr;
+static float *detectorKernel = nullptr;
+static int detectorGainBefore = 0;
+static volatile int detectorMode = DETECT_HETERODYNE, detectorKHz = DETECT_KHZ_DEFAULT, detectorSlower = DETECT_SLOWER_DEFAULT;
+static volatile bool detectorIgnore = false;
+static uint32_t detectorChunks = 0, detectorMaxUs = 0, detectorLate = 0;
+static uint64_t detectorSumUs = 0;
+
+static void releaseDetector() {
+    free(detector);
+    free(detectorRing);
+    free(detectorKernel);
+    detector = nullptr;
+    detectorRing = nullptr;
+    detectorKernel = nullptr;
+}
+
+static void startDetector() {
+    detector = (Detector *)heap_caps_malloc(sizeof(Detector), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    if (!detector) detector = (Detector *)ps_malloc(sizeof(Detector));
+    detectorRing = (int16_t *)ps_malloc(DETECT_RING * sizeof(int16_t));
+    detectorKernel = (float *)ps_malloc(Detector::TAPS * Detector::SLOWEST * sizeof(float));
+    if (!detector || !detectorRing || !detectorKernel) {
+        Serial.println("[detector] no memory for it");
+        releaseDetector();
+        return;
+    }
+    detector->begin(SAMPLE_RATE, detectorRing, detectorKernel);
+    detectorGainBefore = gainNow;
+    detector->autoGain = detectorGainSetting == GAIN_AUTO;
+    applyGain(detector->autoGain ? DETECTOR_GAIN_DB : (int)detectorGainSetting);
+    detectorQuietChunks = detectorStepLeft = 0;
+    settleLeft = max(settleLeft, SETTLE_SAMPLES);
+    dropBacklog();
+    detectorChunks = detectorMaxUs = detectorLate = 0;
+    detectorSumUs = 0;
+    // One chunk of silence ahead of the sound, so that a chunk that comes a
+    // little late finds the speaker's buffers not yet empty
+    static const int16_t silence[256] = {};
+    for (size_t left = CHUNK_FRAMES * 4, written; left > 0; left -= written) {
+        written = 0;
+        i2s_write(I2S_NUM_0, silence, min(left, sizeof(silence)), &written, pdMS_TO_TICKS(50));
+        if (!written) break;
+    }
+#ifndef DETECTOR_SILENT // a test build: everything runs but the speaker's amplifier
+    digitalWrite(PA_ENABLE_PIN, HIGH);
+#endif
+    state = AUDIO_DETECTOR;
+    Serial.printf("[detector] listening at %d dB%s\n", gainNow, detector->autoGain ? " (auto)" : "");
+}
+
+// Room, buffers and file are made while the listening goes on: the codec's
+// buffers hold the sound of the tens of milliseconds it takes
+static void startDetectorRecording() {
+    if (detectorRecording) return;
+    setNotice(AUDIO_NOTICE_NONE);
+    scratchLength = 0;
+    detectorRecording = true;
+    if (setUpRecording(MAX_RECORDING_SECONDS)) Serial.println("[detector] recording");
+    else detectorRecording = false;
+}
+
+static void finishDetectorRecording() {
+    if (!detectorRecording) return;
+    finishRecording();
+    detectorRecording = false;
+    state = AUDIO_DETECTOR; // it listens on, until it is stopped for itself
+}
+
+static void stopDetector() {
+    finishDetectorRecording();
+    digitalWrite(PA_ENABLE_PIN, LOW);
+    Serial.printf("[detector] stopped: %lu chunks, %lu us each, %lu at most, %lu over time; %lu pieces caught, level %.1f, quiet %.1f\n",
+                  (unsigned long)detectorChunks, (unsigned long)(detectorSumUs / max(detectorChunks, (uint32_t)1)),
+                  (unsigned long)detectorMaxUs, (unsigned long)detectorLate, (unsigned long)detector->caught, detector->level, detector->quiet);
+    releaseDetector();
+    i2s_zero_dma_buffer(I2S_NUM_0); // nothing of it at the start of a playback that follows
+    applyGain(detectorGainBefore);
+    state = AUDIO_IDLE;
+}
+
+static void detectorCodecGain(const int16_t *in, size_t frames) {
+    if (detectorStepLeft > 0) {
+        detectorStepLeft--;
+        return;
+    }
+    int peak = 0, gain = gainNow;
+    for (size_t i = 0; i < frames; i++) peak = max(peak, abs((int)in[2 * i]));
+    detectorQuietChunks = peak < AGC_QUIET ? detectorQuietChunks + 1 : 0;
+    if (peak > AGC_LOUD && gain > MIN_GAIN_DB) gain = gainStepDown(gain);
+    else if (detectorQuietChunks >= AGC_RELEASE_CHUNKS && gain < DETECTOR_GAIN_DB) gain = gainStepUp(gain);
+    if (gain == gainNow) return;
+    applyGain(gain);
+    detectorQuietChunks = 0;
+    detectorStepLeft = DETECTOR_STEP_CHUNKS;
+    Serial.printf("[detector] gain %d dB\n", gainNow);
+}
+
+static void detectorChunk(const int16_t *in, int16_t *out, size_t frames, size_t skip) {
+    if (skip) { // the codec still settles
+        memset(out, 0, frames * 4);
+    } else {
+        uint32_t start = micros();
+        if (detector->autoGain) detectorCodecGain(in, frames);
+        // The step of the codec's gain is a click, which is nothing to catch
+        detector->process(in, out, frames, detectorMode, detectorKHz * 1000.0f, DETECT_SLOWER[detectorSlower], detectorIgnore || detectorStepLeft > 0);
+        uint32_t took = micros() - start;
+        detectorChunks++;
+        detectorSumUs += took;
+        detectorMaxUs = max(detectorMaxUs, took);
+        if (took > frames * 1000000ULL / SAMPLE_RATE) detectorLate++;
+#ifdef SERIAL_TEST_COMMANDS
+        static uint32_t caughtBefore = 0;
+        if (detector->caught > caughtBefore) Serial.printf("[detector] caught piece %lu at %lu ms, quiet %.1f, set off by %.1f\n", (unsigned long)detector->caught, millis(), detector->quiet, detector->caughtAt);
+        caughtBefore = detector->caught;
+        if (detectorChunks % 64 == 0) Serial.printf("[detector] level %.1f, quiet %.1f, boost %.1f, %d dB, %lu us\n", detector->level, detector->quiet, detector->hetBoost, gainNow, (unsigned long)took);
+#endif
+    }
+    size_t written;
+    i2s_write(I2S_NUM_0, out, frames * 4, &written, portMAX_DELAY);
+    if (detectorRecording) {
+        takeSamples(out, frames);
+        if (scratchLength >= recordLimit || (streamingRecord && storageStreamFailed())) finishDetectorRecording();
+    }
+}
+
 // Where the moment with this number is in the list now, -1 if it isn't
 static int indexOfNumber(int number) {
     for (int i = 0; i < momentTotal; i++) {
@@ -991,7 +1175,18 @@ static void handleCommand(const Command &cmd) {
         break;
     }
     normalizeHeld = cmd.type == CMD_SUSPEND;
+    // Anything else that is asked for ends the listening for ultrasound
+    if (state == AUDIO_DETECTOR && cmd.type != CMD_NORMALIZE && cmd.type != CMD_RESUME &&
+        cmd.type != CMD_DETECTOR_RECORD && !(cmd.type == CMD_DETECTOR && cmd.arg)) stopDetector();
     switch (cmd.type) {
+    case CMD_DETECTOR: // a stop has been carried out above
+        if (cmd.arg && state == AUDIO_IDLE && audioWake()) startDetector();
+        break;
+    case CMD_DETECTOR_RECORD:
+        if (state != AUDIO_DETECTOR) break;
+        if (cmd.arg) startDetectorRecording();
+        else finishDetectorRecording();
+        break;
     case CMD_NORMALIZE:
         normalizeAdd(cmd.arg);
         break;
@@ -1331,35 +1526,7 @@ static void audioTask(void *) {
         size_t skip = min(frames, settleLeft);
         settleLeft -= skip;
         if (state == AUDIO_RECORDING) {
-            size_t n = min(frames - skip, recordLimit - scratchLength);
-            if (scratchLength == 0 && n > 0 && clockValid()) {
-                // The chunk just read ends about now; its first kept sample came earlier
-                timeval tv;
-                gettimeofday(&tv, nullptr);
-                int64_t us = (int64_t)tv.tv_sec * 1000000 + tv.tv_usec - (int64_t)(frames - skip) * 1000000 / SAMPLE_RATE;
-                recordStartedAt = us / 1000000;
-                recordStartedMs = us / 1000 % 1000;
-                if (streamMoment.recordedAt) { // a file on the card, named by the clock a moment ago: it gets the exact time at its end
-                    streamMoment.recordedAt = recordStartedAt;
-                    streamMoment.startMs = recordStartedMs;
-                }
-            }
-            if (streamingRecord) {
-                static int16_t mono[CHUNK_FRAMES];
-                int chunkPeak = 0;
-                for (size_t i = 0; i < n; i++) {
-                    mono[i] = in[2 * (skip + i)]; // ES8311 ADC is on the left slot
-                    chunkPeak = max(chunkPeak, abs((int)mono[i]));
-                }
-                storageStreamWrite(mono, n);
-                size_t entry = scratchLength / CHUNK_FRAMES / envelopeChunks;
-                envelope[entry] = max(envelope[entry], (uint16_t)chunkPeak);
-            } else {
-                for (size_t i = 0; i < n; i++) {
-                    scratch[scratchLength + i] = in[2 * (skip + i)]; // ES8311 ADC is on the left slot
-                }
-            }
-            scratchLength += n;
+            size_t n = takeSamples(in + 2 * skip, frames - skip);
             if (gainSetting == GAIN_AUTO) autoGain(in, skip + n, skip);
             // At its limit, or as soon as the card has stopped taking it: nothing after that would be kept
             if (scratchLength >= recordLimit || (streamingRecord && storageStreamFailed())) finishRecording();
@@ -1374,6 +1541,8 @@ static void audioTask(void *) {
             }
         } else if (state == AUDIO_SELF_TEST) {
             selfTestChunk(in, out, frames);
+        } else if (state == AUDIO_DETECTOR) {
+            detectorChunk(in, out, frames, skip);
         } else if (state == AUDIO_USB_MIC) {
             static int16_t mono[CHUNK_FRAMES];
             static bool watched = false;
@@ -1466,6 +1635,11 @@ bool audioInit() {
     rampSetting = constrain(prefs.getInt("vramp", RAMP_NORMAL), 0, RAMP_COUNT - 1);
     holdSetting = prefs.getInt("vhold", 0) != 0;
     autoNormalize = prefs.getBool("autonorm", false);
+    detectorGainSetting = prefs.getInt("dgain", GAIN_AUTO);
+    if (detectorGainSetting != GAIN_AUTO) detectorGainSetting = constrain((int)detectorGainSetting, MIN_GAIN_DB, MAX_GAIN_DB);
+    detectorMode = constrain(prefs.getInt("dmode", DETECT_HETERODYNE), 0, DETECT_MODES - 1);
+    detectorKHz = constrain(prefs.getInt("dkhz", DETECT_KHZ_DEFAULT), DETECT_KHZ_MIN, DETECT_KHZ_MAX);
+    detectorSlower = constrain(prefs.getInt("dslow", DETECT_SLOWER_DEFAULT), 0, DETECT_SLOWER_COUNT - 1);
     {
         TiltSettings saved;
         if (prefs.getBytesLength("tilt") == sizeof(saved) && prefs.getBytes("tilt", &saved, sizeof(saved)) == sizeof(saved)) tiltSettings = saved;
@@ -1546,6 +1720,38 @@ void audioDeleteNumber(int number) { sendCommand(CMD_DELETE, number); }
 void audioRecheckCard() { sendCommand(CMD_RECHECK_CARD); }
 void audioSelfTest() { sendCommand(CMD_SELF_TEST); }
 void audioStartUsbMic() { sendCommand(CMD_USB_MIC); }
+
+bool audioDetectorAvailable() { return ready && SAMPLE_RATE >= 96000; }
+void audioDetectorStart() { sendCommand(CMD_DETECTOR, 1); }
+void audioDetectorStop() { sendCommand(CMD_DETECTOR, 0); }
+int audioDetectorMode() { return detectorMode; }
+int audioDetectorKHz() { return detectorKHz; }
+int audioDetectorSlower() { return DETECT_SLOWER[detectorSlower]; }
+void audioDetectorSetMode(int mode) { detectorMode = constrain(mode, 0, DETECT_MODES - 1); }
+void audioDetectorIgnore(bool on) { detectorIgnore = on; }
+void audioDetectorStep(int direction) {
+    if (detectorMode == DETECT_HETERODYNE) detectorKHz = constrain(detectorKHz + direction, DETECT_KHZ_MIN, DETECT_KHZ_MAX);
+    else detectorSlower = constrain(detectorSlower + direction, 0, DETECT_SLOWER_COUNT - 1);
+}
+void audioSetDetectorGain(int db) {
+    detectorGainSetting = db; // taken up when it next starts to listen
+    Preferences prefs;
+    prefs.begin("zvukopis", false);
+    prefs.putInt("dgain", db);
+    prefs.end();
+}
+int audioDetectorGain() { return detectorGainSetting; }
+void audioDetectorRecord(bool on) { sendCommand(CMD_DETECTOR_RECORD, on); }
+bool audioDetectorRecording() { return detectorRecording; }
+void audioDetectorSave() {
+    Preferences prefs;
+    prefs.begin("zvukopis", false);
+    if (prefs.getInt("dmode", DETECT_HETERODYNE) != detectorMode) prefs.putInt("dmode", detectorMode);
+    if (prefs.getInt("dkhz", DETECT_KHZ_DEFAULT) != detectorKHz) prefs.putInt("dkhz", detectorKHz);
+    if (prefs.getInt("dslow", DETECT_SLOWER_DEFAULT) != detectorSlower) prefs.putInt("dslow", detectorSlower);
+    prefs.end();
+}
+
 void audioSetTag(int index, int tag) {
     int number;
     if (numberAt(index, number)) sendCommand(CMD_TAG, number, tag);
@@ -1697,6 +1903,10 @@ float audioLongestRecording() { return (float)recordableSamples() / SAMPLE_RATE;
 bool audioUsingSdCard() { return storageAvailable(); }
 
 int momentCount() { return momentTotal; }
+
+void momentName(const Moment &moment, char *buf, size_t len) {
+    snprintf(buf, len, moment.ultrasonic ? "Ultrasonic moment %d" : "Moment %d", moment.number);
+}
 
 bool momentGet(int index, Moment &out) {
     bool found = false;

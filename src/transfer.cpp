@@ -375,7 +375,7 @@ function setClock(){post('/time?ms='+Date.now())}
 function showTab(t){for(const n of ['live','settings']){$(n).classList.toggle('on',n===t);$('tab-'+n).classList.toggle('on',n===t)}
  const h=t==='live'?'#recording':'#settings';if(location.hash!==h)history.replaceState(null,'',h)}
 showTab(location.hash==='#settings'?'settings':location.hash==='#live'||location.hash==='#recording'?'live':firstTab);
-function del(n){if(confirm('Delete Moment '+n+'? This can\'t be undone.'))post('/delete?n='+n)}
+function del(n){if(confirm('Delete '+document.getElementById('pb-'+n).closest('tr').querySelector('b').textContent+'? This can\'t be undone.'))post('/delete?n='+n)}
 // Calendar of the days with moments; a day filters the list and can be downloaded on its own
 const DAYS={};for(const r of document.querySelectorAll('#moments tr[data-day]')){const d=r.dataset.day;if(/^\d{4}-\d\d-\d\d$/.test(d))DAYS[d]=(DAYS[d]||0)+1}
 let calMonth=null,calDay=null;
@@ -600,7 +600,7 @@ static void sendMoments(char *buf, size_t len) {
         if (!momentGet(i, moment)) break;
         // The folder and the file name are whatever the card holds: escaped like
         // everything else that comes from outside
-        char when[32] = "", name[48], day[12];
+        char when[32] = "", name[64], title[32], day[12];
         char *tag = page->tag, *dayText = page->text[0], *nameText = page->text[1];
         tag[0] = 0;
         momentDay(moment, day, sizeof(day));
@@ -610,6 +610,7 @@ static void sendMoments(char *buf, size_t len) {
             localtime_r(&moment.recordedAt, &local);
             strftime(when, sizeof(when), "%e %b %Y %H:%M:%S", &local);
         }
+        momentName(moment, title, sizeof(title));
         downloadName(moment, name, sizeof(name));
         htmlEscape(name, nameText, sizeof(page->text[1]));
         uint32_t rate = moment.sampleRate ? moment.sampleRate : SAMPLE_RATE;
@@ -624,8 +625,8 @@ static void sendMoments(char *buf, size_t len) {
         snprintf(buf, len,
                  "<tr data-day=\"%s\"><td class=c><button class=ic id=pb-%d title=Play onclick=togglePlay(%d)>"
                  "<svg viewBox=\"0 0 16 16\"><path d=\"M3 1.5v13l11-6.5z\"/></svg></button></td>"
-                 "<td><b>Moment %d</b>%s<br><small>%s</small></td>",
-                 dayText, moment.number, moment.number, moment.number, tag, when);
+                 "<td><b>%s</b>%s<br><small>%s</small></td>",
+                 dayText, moment.number, moment.number, title, tag, when);
         server.sendContent(buf);
         // The delete buttons are marked: the page switches them off while a recording runs
         snprintf(buf, len,
@@ -1395,7 +1396,7 @@ static void handleMoment() {
         server.send(416, "text/plain", "Range not satisfiable");
         return;
     }
-    char name[48];
+    char name[64];
     downloadName(moment, name, sizeof(name));
     snprintf(line, sizeof(line), "%s; filename=\"%s\"", server.hasArg("play") ? "inline" : "attachment", name);
     server.sendHeader("Content-Disposition", line);
@@ -1457,7 +1458,7 @@ static void put32(uint8_t *p, uint32_t v) { p[0] = v; p[1] = v >> 8; p[2] = v >>
 // `fixedLen` when given: the name's length was counted into Content-Length
 // and a re-tag meanwhile could have changed it
 static void zipEntryName(const Moment &moment, char *buf, size_t len, size_t fixedLen = 0) {
-    char day[12], name[48];
+    char day[12], name[64];
     momentDay(moment, day, sizeof(day));
     downloadName(moment, name, sizeof(name));
     snprintf(buf, len, "moments/%s/%s", day, name);
@@ -1525,7 +1526,7 @@ static void handleBackup() {
         return;
     }
 
-    char fileName[48], disposition[80];
+    char fileName[64], disposition[100];
     if (day.length()) snprintf(fileName, sizeof(fileName), "zvukopis-%s.zip", day.c_str());
     else {
         time_t now = time(nullptr);

@@ -17,11 +17,11 @@ The button guide at the bottom of every screen says what the switch does right t
 
 ## The main screen
 
-The top line shows the date and time, whether the SD card is in, the battery and whether it is charging. The second line counts your moments and says how much recording time is left on the card. The two small buttons at its right end open the text library and the calendar.
+The top line shows the date and time, whether the SD card is in, the battery and whether it is charging. The second line counts your moments and says how much recording time is left on the card. The three small buttons at its right end open the ultrasound mode, the text library and the calendar.
 
 Below that is the list: *New recording* first, then your moments, newest on top, each with its time, length and waveform. The list always opens on *New recording*, so one press of the side switch is enough to start a recording.
 
-_Now and then the whole screen flashes black and white for a moment. That is the e-paper cleaning itself, and it is normal: it happens a little while after waking, during long playback and every few pages in the library._
+_Now and then the whole screen redraws itself, although nothing on it has changed. That is the e-paper cleaning itself, and it is normal: it happens a little while after waking, during long playback and every few pages in the library. When Zvukopis starts or goes to sleep, and once in a long while in between, it cleans itself more thoroughly, and the screen flashes black and white for a moment._
 
 ## Recording
 
@@ -76,9 +76,24 @@ To open the calendar, move up from *New recording* to the calendar button and pr
 
 ## The library
 
-Zvukopis can also be used as an e-reader. Put Markdown (.md) or plain text files (.txt) into the `/doc/` folder on the card, or upload them on the web interface, and they appear in the library. To open it, move up from *New recording* to the book button next to the calendar and press in. With a card in, this guide is always in the library: it comes with the firmware, which keeps its own copy in that folder and puts it back as it was at every start. Pick a document and read: up and down turn the pages, press in goes forward, and holding in returns to the library. Each document opens where you left it.
+Zvukopis can also be used as an e-reader. Put Markdown (.md) or plain text files (.txt) into the `/doc/` folder on the card, or upload them on the web interface, and they appear in the library. To open it, move up from *New recording* to the book button next to the calendar and press in. With a card in, this guide is always in the library: it comes with the firmware, which keeps its own copy in that folder and puts it back as it was at every start. Pick a document and read: up and down turn the pages, and holding the switch up or down turns them faster; press in goes forward, and holding in returns to the library. Each document opens where you left it.
 
 Headings, paragraphs, quotations, lists, italics and bold are laid out; the text is shown in plain ASCII, with typographic quotes and dashes in their plain forms. A few accented letters lose their accent, and other letters and signs outside plain English show as question marks. Files can be up to half a megabyte, and the first heading becomes the title of the book.
+
+## Listening to ultrasound
+
+The microphone also picks up sounds too high for our ears, up to 48 kHz, and Zvukopis can turn them into sounds you can hear, live, through its speaker. Bats are the best known example, but jingling keys, some insects and many power supplies are worth trying too. To open this mode, move up from *New recording* to the first of the three small buttons at the top and press in. There are two ways of listening, and the Settings button switches between them. Holding the side switch in returns to the main screen.
+
+- **Heterodyne.** This works like tuning a radio. You choose a frequency, and Zvukopis moves the sounds around it, up to 5 kHz on either side, down to where our ears can follow. What you hear is the difference between the sound and the chosen frequency: tuned to 40 kHz, a sound at 42 kHz is heard as a tone of 2 kHz, one at 41 kHz as a tone of 1 kHz, and one at exactly 40 kHz goes silent. Sounds further away than that are not heard, so you have to look for them.
+- **Time stretching.** Zvukopis waits for a sound above 12 kHz, catches a short piece of it and plays it back slower, which also makes it lower. Up and down choose how many times slower: 5, 8, 10, 15, 20 or 30. At 10 times, a bat calling at 40 kHz is heard at 4 kHz. The playback takes a second and a half, and nothing new is caught until it ends.
+
+**Changing the frequency.** In the heterodyne mode, move the side switch up or down: each press is 1 kHz, between 12 and 46 kHz, and holding it moves faster. The sound follows at once, the number on the screen about half a second later. If you don't know where to start, try 40 kHz and move slowly up and down until the sound is clearest. When its tone drops lower and lower as you turn, you are getting close to its real frequency, which you can then read from the screen.
+
+**Ultrasound gain.** This mode has its own gain, in Advanced settings, so you can change it without changing how your recordings are made. With *Auto*, which is how it starts, faint sounds are made louder and loud ones softer, and only the sounds you hear in this mode count: speech nearby doesn't turn the bats down. In time stretching, every caught piece is brought to about the same loudness, with *Auto* or without. Choose a fixed gain if you want to compare how loud sounds are in the heterodyne mode.
+
+**Recording what you hear.** Press the side switch in to start a recording, and press in again to stop it. It records exactly what comes out of the speaker, not the ultrasound itself, so you can play it on any device. While it records you can still change the frequency or how many times slower, and switch between the two ways of listening. The recording appears in the list as an *Ultrasonic moment*, and its file on the card has *ultrasonic* in its name.
+
+A scheduled recording interrupts the listening, but not a recording you are making here: it waits until that one ends, and then runs for what is left of its time. When no button is pressed for half an hour and nothing is being recorded, Zvukopis goes to sleep.
 
 ## Your own quotes
 
@@ -145,9 +160,10 @@ With the USB cable in a computer or a tablet, Settings > *USB microphone* turns 
 - **Web interface on own hotspot.** Starts the web interface on a network that Zvukopis makes itself, for places without Wi-Fi.
 - **Sync clock.** Sets the clock from the internet, over Wi-Fi. Zvukopis also does this by itself at start-up when its clock was lost (the battery was empty or unplugged) and it knows a Wi-Fi network. The time zone is Central European until you set another one, on the web interface or with the *Set the clock* button on the project page.
 - **Button guide.** Turns the hints at the bottom of the screens on or off. The hints say what the side switch and the two buttons do on the screen you are looking at.
-- **Advanced settings.** Opens three more settings, which most people never need to change. They are the next three in this list.
+- **Advanced settings.** Opens four more settings, which most people never need to change. They are the next four in this list.
 - **Varispeed.** Sets how the playback speed behaves when you hold the switch up or down: the top speed (1, 2, 3, 4 or 6 times; at 1 the sound never runs faster than normal, so the switch only slows it down and turns it backwards), the ramp (how quickly the speed changes) and whether letting go brings the speed back to normal or keeps it.
 - **Tilt control.** Sets what tilting the device does while you hold the Settings button during playback. Each press on a row moves it to its next value: what tilting sideways changes (the speed, the volume or nothing) and which way is faster or louder, the same for tilting forward or back, the angle at which the effect is whole (30, 45, 60 or 90 degrees), the curve (gentle at first, even, or quick at first) and the loudest volume (2, 4 or 8 times).
+- **Ultrasound gain.** Sets how much the sounds are amplified in the ultrasound mode: *Auto*, or a fixed value from 18 to 54 dB in steps of 6 dB. It doesn't change your recordings.
 - **Normalize recordings.** Turns the normalizing of new recordings on or off; it is off at first. With it on, each new recording is raised to -0.5 dBFS, by 30 dB at most.
 - **USB card reader.** Turns Zvukopis into a card reader, so that the SD card appears as a drive on a computer connected with the USB cable.
 - **USB microphone.** Turns Zvukopis into a microphone for a computer or a tablet connected with the USB cable.

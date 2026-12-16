@@ -26,6 +26,7 @@ static const uint32_t MOMENT_CHUNK_VERSION = 2;
 // A flag in the chunk's version field, which nothing reads as a number: the
 // chunk has no byte left, and the header's size is fixed
 static const uint32_t CHUNK_NORMALIZED = 0x10000;
+static const uint32_t CHUNK_ULTRASONIC = 0x20000; // another: recorded in the ultrasound mode
 
 static bool mounted = false;
 static bool cardLent = false; // handed out for raw access (the USB card reader), until the restart that ends it
@@ -122,7 +123,7 @@ void storageMomentFileName(const Moment &moment, char *buf, size_t len) {
         snprintf(base, sizeof(base), "MOMENT_%04d", moment.number);
     }
     tagSuffix(moment, suffix, sizeof(suffix));
-    snprintf(buf, len, "%s%s.wav", base, suffix);
+    snprintf(buf, len, "%s%s%s.wav", base, moment.ultrasonic ? "_ultrasonic" : "", suffix);
 }
 
 // The day's folder and a file name from the time and tag, made unique if taken
@@ -239,11 +240,13 @@ size_t storageWavHeader(const Moment &moment, uint8_t *buf) {
     p += sizeof(fmt);
 
     BextChunk bext = {};
+    char name[32];
+    momentName(moment, name, sizeof(name));
     if (moment.micGainDb) {
-        snprintf(bext.description, sizeof(bext.description), "Zvukopis Moment %d; mic gain %d dB%s; %d Hz 16-bit", moment.number,
+        snprintf(bext.description, sizeof(bext.description), "Zvukopis %s; mic gain %d dB%s; %d Hz 16-bit", name,
                  moment.micGainDb, moment.micGainAuto ? " (auto)" : "", SAMPLE_RATE);
     } else { // a recording found again without its header: what gain it was made with is not known
-        snprintf(bext.description, sizeof(bext.description), "Zvukopis Moment %d; %d Hz 16-bit", moment.number, SAMPLE_RATE);
+        snprintf(bext.description, sizeof(bext.description), "Zvukopis %s; %d Hz 16-bit", name, SAMPLE_RATE);
     }
     strncpy(bext.originator, "Zvukopis", sizeof(bext.originator));
     snprintf(bext.originatorReference, sizeof(bext.originatorReference), "zvukopis-%04d", moment.number);
@@ -265,7 +268,7 @@ size_t storageWavHeader(const Moment &moment, uint8_t *buf) {
     memcpy(p, &bext, sizeof(bext));
     p += sizeof(bext);
 
-    MomentChunk extra = {MOMENT_CHUNK_VERSION | (moment.normalized ? CHUNK_NORMALIZED : 0), moment.number, moment.recordedAt, moment.gain};
+    MomentChunk extra = {MOMENT_CHUNK_VERSION | (moment.normalized ? CHUNK_NORMALIZED : 0) | (moment.ultrasonic ? CHUNK_ULTRASONIC : 0), moment.number, moment.recordedAt, moment.gain};
     memcpy(extra.waveform, moment.waveform, WAVEFORM_BINS);
     extra.tag = moment.tag;
     extra.startMs = moment.startMs;
@@ -551,6 +554,7 @@ static HeaderKind readMomentHeader(File &f, Moment &moment) {
             f.read((uint8_t *)&extra, sizeof(extra));
             moment.number = extra.number;
             moment.normalized = (extra.version & CHUNK_NORMALIZED) != 0;
+            moment.ultrasonic = (extra.version & CHUNK_ULTRASONIC) != 0;
             moment.recordedAt = extra.recordedAt;
             moment.gain = extra.gain;
             memcpy(moment.waveform, extra.waveform, WAVEFORM_BINS);

@@ -5,6 +5,7 @@
 #include <time.h>
 
 #include "config.h"
+#include "detector.h"
 #include "tilt.h"
 
 // Sound moment engine on the board's ES8311 codec (mic in + speaker out over I2S).
@@ -33,12 +34,12 @@ static const int WAVEFORM_BINS = 77;
 static const int TAG_NONE = 0;
 
 struct Moment {
-    int number;                      // shown as "Moment N"; numbers are never reused
+    int number;                      // shown as "Moment N" (momentName); numbers are never reused
     time_t recordedAt;               // UTC start of the recording, 0 if the clock wasn't set
     uint16_t startMs;                // milliseconds past recordedAt
     uint8_t tag;                     // category slot, TAG_NONE for none
     char folder[12];                 // on the SD card: the day's folder in /moments ("2026-10-28", or "undated")
-    char fileName[48];               // ... and the file in it: 2026-10-28T10-05-15_nature.wav
+    char fileName[64];               // ... and the file in it: 2026-10-28T10-05-15_nature.wav
     int16_t *samples;                // mono, SAMPLE_RATE Hz; nullptr when the moment is on the SD card
     size_t length;                   // in samples
     uint32_t sampleRate;             // of this moment's samples (older files: 48000)
@@ -48,6 +49,7 @@ struct Moment {
     uint8_t micGainDb;               // the codec's gain when the recording ended (for the file's bext description)
     uint8_t micGainAuto;             // ... and whether that was auto gain
     uint8_t normalized;              // its sound has been normalized: asked again, nothing is done to it
+    uint8_t ultrasonic;              // recorded in the ultrasound mode: what was heard there, not the microphone's own sound
 };
 
 enum AudioState {
@@ -58,6 +60,7 @@ enum AudioState {
     AUDIO_SELF_TEST,
     AUDIO_FORMATTING, // the SD card is being formatted
     AUDIO_USB_MIC,    // the mic streams to the computer over USB (usbmic.h), until a restart
+    AUDIO_DETECTOR,   // ultrasound from the mic, made audible, to the speaker (detector.h)
 };
 
 // Requires Wire to be started on the PMU/codec I2C bus (boardPowerInit does that)
@@ -119,6 +122,29 @@ void audioFormatCard();
 int audioFormatResult(); // 0 none yet, 1 done, -1 failed
 void audioSelfTest(); // speaker -> mic loopback check, results on serial
 void audioStartUsbMic(); // the mic's samples go to usbMicFeed() from now on; gain changes still apply
+// Ultrasound, live (detector.h). It runs until it is stopped, or until
+// anything else is asked of the audio: a recording, a playback, sleep. The
+// screen that shows it starts it again afterwards (uiTick).
+bool audioDetectorAvailable(); // the sound runs, and fast enough for ultrasound
+void audioDetectorStart();
+void audioDetectorStop();
+int audioDetectorMode(); // DetectorMode
+int audioDetectorKHz();
+int audioDetectorSlower(); // times
+void audioDetectorSetMode(int mode);
+void audioDetectorStep(int direction); // +1 or -1: a kHz, or the next slowing
+// Its gain, apart from the mic gain: in dB, or GAIN_AUTO; kept across restarts
+void audioSetDetectorGain(int db);
+int audioDetectorGain();
+// Records what it plays, as an ultrasonic moment, until it is stopped or the
+// listening ends. Listening goes on meanwhile, and the state stays
+// AUDIO_DETECTOR (AUDIO_SAVING for a moment at the end).
+void audioDetectorRecord(bool on);
+bool audioDetectorRecording();
+void audioDetectorSave(); // keeps the three in settings, if they changed
+// The panel is being refreshed, which the microphone hears: until it is over,
+// time stretching catches nothing
+void audioDetectorIgnore(bool on);
 // The codec powers down by itself after 2 s idle and back up on the next
 // record or play request.
 // For sleep: suspend finishes any recording, stops playback, powers the codec
@@ -173,4 +199,5 @@ bool audioUsingSdCard();
 // Moments are ordered newest first. momentListVersion() changes whenever the list does.
 int momentCount();
 bool momentGet(int index, Moment &out);
+void momentName(const Moment &moment, char *buf, size_t len); // "Moment 12" or "Ultrasonic moment 12"
 uint32_t momentListVersion();

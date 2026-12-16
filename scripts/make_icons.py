@@ -26,6 +26,7 @@ ICONS = [
     ("audio-waveform", 32, "IconRowNormalize"),
     ("gauge", 32, "IconRowVarispeed"),
     ("rotate-3d", 32, "IconRowTilt"),
+    (None, 32, "IconRowUltrasound"), # BAT, below
     ("calendar-clock", 32, "IconRowSchedule"),
     ("wifi", 32, "IconRowWeb"),
     ("router", 32, "IconRowHotspot"),
@@ -38,6 +39,35 @@ ICONS = [
     ("rotate-ccw", 32, "IconRowReset"),
     ("sliders-horizontal", 32, "IconRowAdvanced"),
 ]
+
+# Lucide has no bat, so this one is drawn here: the left half, mirrored
+BAT = '''
+...........#..
+...........##.
+....#......###
+...##......#.#
+..####.....#.#
+..######...###
+.#########.###
+.#############
+##############
+##############
+###.####.#####
+##...##...####
+##...#.....###
+#....#.....###
+#...........##
+............##
+.............#
+'''.split()
+
+
+def bat_bits(size):
+    rows = [r + r[::-1] for r in BAT]
+    left, top = (size - len(rows[0])) // 2, (size - len(rows)) // 2
+    dots = {(left + x, top + y) for y, r in enumerate(rows) for x, c in enumerate(r) if c == "#"}
+    return [sum(1 << b for b in range(8) if (i * 8 + b, y) in dots) for y in range(size) for i in range((size + 7) // 8)]
+
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -54,14 +84,17 @@ def main():
            f"// {LUCIDE_VERSION}); don't edit.", "", "#include <Arduino.h>", ""]
     with tempfile.TemporaryDirectory() as tmp:
         for name, size, ident in ICONS:
-            url = f"https://unpkg.com/lucide-static@{LUCIDE_VERSION}/icons/{name}.svg"
-            svg = os.path.join(tmp, name + ".svg")
-            png = os.path.join(tmp, name + ".png")
-            urllib.request.urlretrieve(url, svg)
-            subprocess.run(["resvg", "-w", str(size), "-h", str(size), svg, png], check=True)
-            xbm = subprocess.run(["magick", png, "-background", "white", "-alpha", "remove", "-threshold", "50%", "xbm:-"],
-                                 check=True, capture_output=True, text=True).stdout
-            bits = xbm_bits(xbm)
+            if name is None:
+                name, bits = "bat (drawn in make_icons.py)", bat_bits(size)
+            else:
+                url = f"https://unpkg.com/lucide-static@{LUCIDE_VERSION}/icons/{name}.svg"
+                svg = os.path.join(tmp, name + ".svg")
+                png = os.path.join(tmp, name + ".png")
+                urllib.request.urlretrieve(url, svg)
+                subprocess.run(["resvg", "-w", str(size), "-h", str(size), svg, png], check=True)
+                xbm = subprocess.run(["magick", png, "-background", "white", "-alpha", "remove", "-threshold", "50%", "xbm:-"],
+                                     check=True, capture_output=True, text=True).stdout
+                bits = xbm_bits(xbm)
             assert len(bits) == (size + 7) // 8 * size, (name, len(bits))
             out.append(f"// {name}, {size} x {size}")
             out.append(f"static const int {ident}Size = {size};")

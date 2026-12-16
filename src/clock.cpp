@@ -122,7 +122,7 @@ static void setSystemTime(time_t now) {
 }
 
 static bool shouldAbort() {
-    return syncPaused || audioState() == AUDIO_RECORDING;
+    return syncPaused || audioState() == AUDIO_RECORDING || audioDetectorRecording();
 }
 
 static ClockSync syncOnce() {

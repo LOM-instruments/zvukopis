@@ -69,6 +69,7 @@ static const uint32_t SLEEP_SCREEN_TIMEOUT_MS = 15000;
 static const uint32_t BATTERY_READ_MS = 30000;
 static const uint32_t SETTINGS_READ_MS = 2000;       // USB plugged in or not, while settings are up
 static const uint32_t AUTO_SLEEP_MS = 5 * 60 * 1000; // idle time before sleeping on its own
+static const uint32_t DETECTOR_SLEEP_MS = 30 * 60 * 1000; // ... while it listens for ultrasound, when nobody may press anything for long
 static const uint32_t RESULT_MS = 10000;             // how long a sync or format result, or a recording's notice, stays up
 static const uint32_t USB_GONE_MS = 2000;            // without USB power in a USB mode: the cable was pulled
 static const uint32_t USB_GONE_CHECK_MS = 250;       // ... looked at this often, to be gone before the microphone's 3 s stall guard
@@ -88,6 +89,7 @@ enum Screen {
     SCREEN_READER,      // one of them, page by page
     SCREEN_UPDATE,      // how to get the newest firmware
     SCREEN_SCHEDULE_EDIT, // one scheduled recording, being set up or changed
+    SCREEN_DETECTOR,      // ultrasound made audible, live (detector.h)
 };
 
 enum Overlay {
@@ -107,13 +109,14 @@ enum Overlay {
 static const int ROW_BACK = -1;     // sub-screens
 static const int ROW_CALENDAR = -1; // main list
 static const int ROW_LIBRARY = -2;  // main list, when the card has documents
+static const int ROW_DETECTOR = -3; // main list: ultrasound
 
 // Every row there is, in one order; which of them a screen shows, and in what
 // order, is in the two lists below. `selected` is a place in the list shown.
-enum SettingsRow { SET_GAIN, SET_NORMALIZE, SET_VARISPEED, SET_TILT, SET_SCHEDULE, SET_WEB, SET_HOTSPOT, SET_SYNC, SET_GUIDE, SET_CARD_READER, SET_USB_MIC, SET_FORMAT, SET_UPDATE, SET_RESET, SET_ADVANCED, SET_ROWS };
+enum SettingsRow { SET_GAIN, SET_NORMALIZE, SET_VARISPEED, SET_TILT, SET_ULTRASOUND, SET_SCHEDULE, SET_WEB, SET_HOTSPOT, SET_SYNC, SET_GUIDE, SET_CARD_READER, SET_USB_MIC, SET_FORMAT, SET_UPDATE, SET_RESET, SET_ADVANCED, SET_ROWS };
 static const SettingsRow MAIN_ROWS[] = {SET_GAIN, SET_SCHEDULE, SET_WEB, SET_HOTSPOT, SET_SYNC, SET_GUIDE, SET_ADVANCED, SET_CARD_READER, SET_USB_MIC, SET_FORMAT, SET_UPDATE, SET_RESET};
 // Advanced settings: what most people never need to change
-static const SettingsRow ADVANCED_ROWS[] = {SET_VARISPEED, SET_TILT, SET_NORMALIZE};
+static const SettingsRow ADVANCED_ROWS[] = {SET_VARISPEED, SET_TILT, SET_ULTRASOUND, SET_NORMALIZE};
 static volatile bool settingsAdvanced = false; // the Settings screen shows the advanced rows
 static int settingsCount(bool advanced) { return advanced ? sizeof(ADVANCED_ROWS) / sizeof(ADVANCED_ROWS[0]) : sizeof(MAIN_ROWS) / sizeof(MAIN_ROWS[0]); }
 static SettingsRow settingsRowAt(bool advanced, int place) {
@@ -127,6 +130,7 @@ static int settingsPlace(SettingsRow row) {
     return 0;
 }
 static const char *const UPDATE_URL = "https://zvukopis.lom.audio"; // the project page with the web flasher
+static volatile bool gainOfUltrasound = false; // which of the two gains the picker sets
 static const int GAIN_CHOICES[] = {GAIN_AUTO, 18, 24, 30, 36, 42, 48, 54};
 static const int GAIN_CHOICE_COUNT = sizeof(GAIN_CHOICES) / sizeof(GAIN_CHOICES[0]);
 // The long-press menu: the tags, then Frequency analysis, Normalize, Delete..., Cancel
@@ -228,6 +232,7 @@ static int visibleRows() { return (listBottom() - LIST_TOP) / ROW_H; }
 #define VISIBLE_ROWS visibleRows()
 static Document readerDocument;      // the one open in the reader
 static volatile int readerPage = 0;
+static volatile int readerHeld = 0; // +1 or -1 while up or down is held in a document: its pages run
 static Screen spectrumFrom = SCREEN_LIST;
 static int spectrumFromSelected = 0;
 static volatile bool sleepRequested = false;
@@ -481,6 +486,8 @@ struct ViewState {
     uint32_t transferRequests;
     int cardEjected;
     int gainSetting;
+    int detectorGain;
+    bool gainOfUltrasound;
     int varispeedMax, varispeedRamp;
     bool varispeedHold;
     uint8_t tilt[sizeof(TiltSettings)]; // as bytes: the whole view is compared byte by byte
@@ -513,6 +520,8 @@ struct ViewState {
     // The schedule editor's values and what is being adjusted; 0 on other screens
     int editDay, editTime, editSeconds, editDaily, editPart;
     int editChanging; // it changes an entry, where 0 is a new one
+    int detectorMode, detectorKHz, detectorSlower; // 0 on other screens
+    bool detectorRecording;
 };
 
 // What went wrong with a recording, for the main screen to say for RESULT_MS
@@ -555,6 +564,9 @@ static ViewState currentView() {
     v.momentCount = momentCount();
     v.listVersion = momentListVersion();
     v.audio = audioState();
+    // Listening for ultrasound is part of its screen: it starts and ends with
+    // it, a moment later, which is not to draw the panel twice
+    if (v.audio == AUDIO_DETECTOR || audioDetectorRecording()) v.audio = AUDIO_IDLE;
     v.playingIndex = audioPlayingIndex();
     v.secondsLeft = (int)audioSecondsLeft();
     v.listFull = audioListFull();
@@ -580,6 +592,8 @@ static ViewState currentView() {
     v.transferRequests = transfer.requests;
     v.cardEjected = screen == SCREEN_CARD_READER && cardReaderEjected();
     v.gainSetting = audioMicGainSetting();
+    v.detectorGain = audioDetectorGain();
+    v.gainOfUltrasound = overlay == OVERLAY_GAIN && gainOfUltrasound;
     v.varispeedMax = audioVarispeedMax();
     v.varispeedRamp = audioVarispeedRamp();
     v.varispeedHold = audioVarispeedHold();
@@ -589,7 +603,7 @@ static ViewState currentView() {
     }
     v.autoNormalize = audioAutoNormalize();
     v.menuNormalizing = overlay == OVERLAY_MENU && audioNormalizeWaiting(menuMoment);
-    v.gainNow = screen == SCREEN_USB_MIC ? 0 : audioMicGain(); // not shown there, and a change must not refresh the panel
+    v.gainNow = screen == SCREEN_USB_MIC || screen == SCREEN_DETECTOR || audioState() == AUDIO_DETECTOR ? 0 : audioMicGain(); // not shown there, and a change must not refresh the panel
     v.configVersion = configVersion();
     Schedule next;
     int nextIndex;
@@ -616,6 +630,12 @@ static ViewState currentView() {
         v.editDaily = editDaily;
         v.editPart = editPart;
         v.editChanging = editOriginal != 0;
+    }
+    if (v.screen == SCREEN_DETECTOR) {
+        v.detectorMode = audioDetectorMode();
+        v.detectorKHz = audioDetectorKHz();
+        v.detectorSlower = audioDetectorSlower();
+        v.detectorRecording = audioDetectorRecording();
     }
 
     // Playback: the playhead moves in steps (a bar of the list's waveform, a
@@ -843,6 +863,12 @@ static void iconCalendar(int cx, int cy, uint16_t fg, uint16_t bg) {
     for (int r = 0; r < 2; r++) {
         for (int c = 0; c < 3; c++) canvas->fillRect(x + 5 + c * 6, y + 10 + r * 5, 3, 3, fg);
     }
+}
+
+// Ultrasound: a bat
+static void iconUltrasound(int cx, int cy, uint16_t fg, uint16_t bg) {
+    (void)bg;
+    canvas->drawXBitmap(cx - IconRowUltrasoundSize / 2, cy - IconRowUltrasoundSize / 2, IconRowUltrasound, IconRowUltrasoundSize, IconRowUltrasoundSize, fg);
 }
 
 // Bars of a spectrum, for frequency analysis
@@ -1100,6 +1126,11 @@ static void drawMainHeader(const ViewState &v) {
     if (v.libraryCount > 0) {
         buttonsLeft -= HEADER_BUTTON;
         drawHeaderButton(buttonsLeft, SECOND_BASELINE - 7, HEADER_BUTTON, v.selected == ROW_LIBRARY, iconBook);
+        buttonsLeft -= 8;
+    }
+    if (audioDetectorAvailable()) {
+        buttonsLeft -= HEADER_BUTTON;
+        drawHeaderButton(buttonsLeft, SECOND_BASELINE - 7, HEADER_BUTTON, v.selected == ROW_DETECTOR, iconUltrasound);
     }
     canvas->fillRect(MARGIN, HEADER_LINE_Y, SW - 2 * MARGIN, 2, INK);
 
@@ -1123,6 +1154,7 @@ static void drawMainHeader(const ViewState &v) {
         char left[16];
         formatTimeLeft(left, sizeof(left), v.secondsLeft);
         snprintf(buf, sizeof(buf), "%s to record", left);
+        if (x + 14 + textWidth(&Text22, buf) > buttonsLeft - 8) snprintf(buf, sizeof(buf), "%s left", left); // beside the three buttons
     }
     drawText(x + 14, SECOND_BASELINE, &Text22, buf, INK);
 }
@@ -1205,18 +1237,26 @@ static void drawMomentRow(int index, int y, uint16_t fg, const ViewState &v, boo
     else iconPlay(MARGIN + 14, lineY - 8, fg);
 
     char buf[32];
-    snprintf(buf, sizeof(buf), "Moment %d", moment.number);
+    char total[12];
+    formatTime(total, sizeof(total), momentSeconds(moment));
+    momentName(moment, buf, sizeof(buf));
     drawText(MARGIN + 44, lineY, &Bold22, buf, fg);
-    int x = MARGIN + 44 + textWidth(&Bold22, buf) + 12;
+    const int nameEnd = MARGIN + 44 + textWidth(&Bold22, buf);
+    int x = nameEnd + 12;
     if (moment.recordedAt && !playing) { // while playing, the speed takes its place
-        formatLocal(buf, sizeof(buf), showDate ? "%e %b %H:%M" : "%H:%M:%S", moment.recordedAt);
-        drawText(x, lineY, &Text22, buf, fg);
-        x += textWidth(&Text22, buf) + 14;
+        // After the long name of an ultrasonic moment there is room for the day or the minute only, or for neither
+        const int right = SW - MARGIN - textWidth(&Mono22, total) - 10 - (tagShown(moment.tag) ? 36 : 0);
+        const char *const formats[2] = {showDate ? "%e %b %H:%M" : "%H:%M:%S", showDate ? "%e %b" : "%H:%M"};
+        for (const char *format : formats) {
+            formatLocal(buf, sizeof(buf), format, moment.recordedAt);
+            if (x + textWidth(&Text22, buf) > right) continue;
+            drawText(x, lineY, &Text22, buf, fg);
+            x += textWidth(&Text22, buf) + 14;
+            break;
+        }
     }
     if (tagShown(moment.tag)) iconTag(moment.tag, x + 11, lineY - 8, 11, fg); // reads as part of the description
 
-    char total[12];
-    formatTime(total, sizeof(total), momentSeconds(moment));
     if (playing) {
         char elapsed[12];
         formatTime(elapsed, sizeof(elapsed), v.playSeconds);
@@ -1226,6 +1266,7 @@ static void drawMomentRow(int index, int y, uint16_t fg, const ViewState &v, boo
         } else {
             snprintf(buf, sizeof(buf), "%s / %s", elapsed, total);
         }
+        if (SW - MARGIN - textWidth(&Mono22, buf) < nameEnd + 10) strlcpy(buf, elapsed, sizeof(buf));
     } else {
         snprintf(buf, sizeof(buf), "%s", total);
     }
@@ -1436,7 +1477,7 @@ static void drawCalendar(const ViewState &v) {
 
 // The rows' icons (icons.h), in the order of SettingsRow
 static const int ROW_ICON_SIZE = IconRowGainSize;
-static const uint8_t *const ROW_ICONS[SET_ROWS] = {IconRowGain, IconRowNormalize, IconRowVarispeed, IconRowTilt, IconRowSchedule, IconRowWeb, IconRowHotspot, IconRowSync,
+static const uint8_t *const ROW_ICONS[SET_ROWS] = {IconRowGain, IconRowNormalize, IconRowVarispeed, IconRowTilt, IconRowUltrasound, IconRowSchedule, IconRowWeb, IconRowHotspot, IconRowSync,
                                                    IconRowGuide, IconRowCardReader, IconRowUsbMic, IconRowFormat, IconRowUpdate, IconRowReset, IconRowAdvanced};
 
 static void settingsRowText(SettingsRow row, const ViewState &v, const char *&title, char *detail, size_t len,
@@ -1462,13 +1503,18 @@ static void settingsRowText(SettingsRow row, const ViewState &v, const char *&ti
         if (v.gainSetting == GAIN_AUTO) snprintf(detail, len, "Auto, now %d dB", v.gainNow);
         else snprintf(detail, len, "%d dB", v.gainSetting);
         break;
+    case SET_ULTRASOUND:
+        title = "Ultrasound gain";
+        if (v.detectorGain == GAIN_AUTO) snprintf(detail, len, "Auto: follows what you hear");
+        else snprintf(detail, len, "%d dB", v.detectorGain);
+        break;
     case SET_VARISPEED:
         title = "Varispeed";
         snprintf(detail, len, "Up to %dx, %s ramp%s", v.varispeedMax, varispeedRampName(v.varispeedRamp), v.varispeedHold ? ", keeps speed" : "");
         break;
     case SET_ADVANCED:
         title = "Advanced settings";
-        snprintf(detail, len, "Varispeed, tilt control, normalizing");
+        snprintf(detail, len, "Varispeed, tilt, ultrasound, normalizing");
         break;
     case SET_NORMALIZE:
         title = "Normalize recordings";
@@ -2054,8 +2100,8 @@ static void drawFftGraph(const ViewState &v, const Spectrogram *sp) {
 static void drawSpectrum(const ViewState &v) {
     Moment moment;
     if (!momentGet(momentIndexByNumber(v.spectrumMoment), moment)) return;
-    char title[24];
-    snprintf(title, sizeof(title), "Moment %d", moment.number);
+    char title[32];
+    momentName(moment, title, sizeof(title));
     const char *subtitle = v.spectrumView == VIEW_FFT ? "Spectrum (FFT)" : "Spectrogram";
     drawSubHeader(v, title, subtitle);
     // Contrast gauge after the subtitle: four bars, the set level filled
@@ -2470,6 +2516,101 @@ static void drawReader(const ViewState &v) {
     xSemaphoreGive(readerLock);
 }
 
+// What pressing in does on the ultrasound screen, on a bar like the selected
+// row of the main list
+static void drawDetectorBar(int y, bool recording) {
+    const int h = 56;
+    const char *label = recording ? "Press in to stop" : "Press in to record";
+    canvas->fillRoundRect(MARGIN - 12, y, SW - 2 * MARGIN + 24, h, 12, INK);
+    const int left = (SW - 36 - textWidth(&Bold27, label)) / 2;
+    if (recording) iconStop(left + 10, y + h / 2, PAPER);
+    else iconRecord(left + 10, y + h / 2, PAPER);
+    drawText(left + 36, y + 37, &Bold27, label, PAPER);
+}
+
+static void drawDetectorRecording(int y) {
+    const char *title = "Recording";
+    const int left = (SW - 44 - textWidth(&Bold44, title)) / 2;
+    canvas->fillCircle(left + 14, y - 15, 14, INK);
+    drawText(left + 44, y, &Bold44, title, INK);
+    drawTextCentered(SW / 2, y + 44, &Text22, "what you hear, as an ultrasonic moment", INK);
+}
+
+// Ultrasound: which of the two ways, the value that up and down change, and
+// what it makes of the sound
+static void drawDetector(const ViewState &v) {
+    char subtitle[48];
+    const char *problem = mainNotice(v);
+    if (problem) strlcpy(subtitle, problem, sizeof(subtitle));
+    else if (v.detectorRecording) strlcpy(subtitle, "Recording", sizeof(subtitle));
+    else if (v.detectorGain == GAIN_AUTO) snprintf(subtitle, sizeof(subtitle), "Listening, auto gain");
+    else snprintf(subtitle, sizeof(subtitle), "Listening, %d dB", v.detectorGain);
+    drawSubHeader(v, "Ultrasound", subtitle, false);
+    const int cx = SW / 2, width = SW - 2 * MARGIN;
+    const int tabY = LIST_TOP + 10, tabH = 48, tabW = (width - 12) / 2;
+    static const char *const names[DETECT_MODES] = {"Heterodyne", "Time stretching"};
+    for (int i = 0; i < DETECT_MODES; i++) {
+        int x = MARGIN + i * (tabW + 12);
+        bool on = v.detectorMode == i;
+        if (on) canvas->fillRoundRect(x, tabY, tabW, tabH, 8, INK);
+        else canvas->drawRoundRect(x, tabY, tabW, tabH, 8, INK);
+        drawTextCentered(x + tabW / 2, tabY + 32, &Bold22, names[i], on ? PAPER : INK);
+    }
+
+    char value[16], text[256];
+    const int valueY = tabY + tabH + 96, barY = 402, textY = 492; // the bar's place is the same in both modes
+    bool tuning = v.detectorMode == DETECT_HETERODYNE;
+    if (tuning) snprintf(value, sizeof(value), "%d kHz", v.detectorKHz);
+    else snprintf(value, sizeof(value), "%dx", v.detectorSlower);
+    canvas->setTextSize(2); // the largest font, doubled: to be read at arm's length, in the dark
+    drawTextCentered(cx, valueY, &Bold44, value, INK);
+    canvas->setTextSize(1);
+
+    drawDetectorBar(barY, v.detectorRecording);
+    int y = valueY + 56;
+    if (tuning) {
+        // The scale, what is heard around the tuning, and the tuning itself
+        const int barH = 26, low = 5, high = 48; // kHz at the two ends; the microphone's range ends there
+        auto at = [&](int khz) { return MARGIN + (khz - low) * (width - 1) / (high - low); };
+        for (int x = at(max(low, v.detectorKHz - DETECT_REACH_KHZ)); x <= at(min(high, v.detectorKHz + DETECT_REACH_KHZ)); x++) {
+            for (int row = 0; row < barH; row++) {
+                if ((x + row) % 3 == 0) canvas->drawPixel(x, y + row, INK);
+            }
+        }
+        canvas->fillRect(MARGIN, y + barH, width, 2, INK);
+        for (int khz = low; khz <= high; khz += 5) {
+            canvas->fillRect(min(at(khz), SW - MARGIN - 2), y + barH, 2, khz % 10 == 0 ? 12 : 7, INK);
+            if (khz % 10 == 0 && khz < high) {
+                char label[8];
+                snprintf(label, sizeof(label), "%d", khz);
+                drawTextCentered(at(khz), y + barH + 34, &Text22, label, INK);
+            }
+        }
+        canvas->fillRect(at(v.detectorKHz) - 2, y - 10, 5, barH + 10, INK);
+        y = textY;
+        if (v.detectorRecording) return drawDetectorRecording(y + 56);
+        y = drawWrapped(MARGIN, y, width, 30, &Text22, "Move the switch up or down to change the frequency, hold it to move faster.", true, false) + 14;
+        snprintf(text, sizeof(text), "It works like tuning a radio. You hear sounds between %d and %d kHz, moved down to where our ears can follow: "
+                 "a sound at %d kHz is heard as a tone of 2 kHz.",
+                 v.detectorKHz - DETECT_REACH_KHZ, min(v.detectorKHz + DETECT_REACH_KHZ, high), v.detectorKHz + 2);
+    } else {
+        drawTextCentered(cx, y, &Bold27, "slower and lower", INK);
+        y = textY;
+        if (v.detectorRecording) return drawDetectorRecording(y + 56);
+        char tone[8];
+        int tenths = (400 + v.detectorSlower / 2) / v.detectorSlower;
+        if (tenths % 10) snprintf(tone, sizeof(tone), "%d.%d", tenths / 10, tenths % 10);
+        else snprintf(tone, sizeof(tone), "%d", tenths / 10);
+        y = drawWrapped(MARGIN, y, width, 30, &Text22, "Move the switch up or down to change how many times slower.", true, false) + 14;
+        snprintf(text, sizeof(text), "A sound above %d kHz is caught and played back %d times slower. A tone of 40 kHz is heard at %s kHz.",
+                 DETECT_FLOOR_KHZ, v.detectorSlower, tone);
+    }
+    y = drawWrapped(MARGIN, y, width, 30, &Text22, text, true, false) + 14;
+    if (v.guide) return; // it says the rest
+    drawWrapped(MARGIN, y, width, 30, &Text22, tuning ? "The Settings button switches to time stretching. Hold the switch in to leave."
+                                                             : "The Settings button switches to heterodyne. Hold the switch in to leave.", true, false);
+}
+
 // How to update: the project page, as a QR code and three steps
 static void drawUpdate(const ViewState &v) {
     drawSubHeader(v, "Firmware update", "This is " FIRMWARE_VERSION, false);
@@ -2590,7 +2731,7 @@ static void drawDeleteDialog(const ViewState &v) {
     Moment moment;
     if (!momentGet(index, moment)) return;
     char title[32], detail[48], duration[12];
-    snprintf(title, sizeof(title), "Delete Moment %d?", moment.number);
+    snprintf(title, sizeof(title), moment.ultrasonic ? "Delete ultrasonic moment %d?" : "Delete Moment %d?", moment.number);
     formatTime(duration, sizeof(duration), momentSeconds(moment));
     snprintf(detail, sizeof(detail), "%s  -  can't be undone", duration);
     drawConfirm(v, [] { iconTrash(SW / 2, CONFIRM_Y + 58); }, title, detail, "Delete");
@@ -2623,17 +2764,17 @@ static void drawGainPicker(const ViewState &v) {
     const int itemH = 40, y = 126, h = 70 + GAIN_CHOICE_COUNT * itemH + 12;
     const int w = SW - 2 * MARGIN - 16, x = (SW - w) / 2;
     dialogBox(y, h);
-    drawText(x + 24, y + 44, &Bold32, "Mic gain", INK);
+    drawText(x + 24, y + 44, &Bold32, v.gainOfUltrasound ? "Ultrasound gain" : "Mic gain", INK);
     for (int i = 0; i < GAIN_CHOICE_COUNT; i++) {
         int iy = y + 62 + i * itemH;
         bool chosen = i == v.overlayChoice;
         uint16_t fg = chosen ? PAPER : INK;
         if (chosen) canvas->fillRoundRect(x + 12, iy, w - 24, itemH - 4, 10, INK);
         char label[48];
-        if (GAIN_CHOICES[i] == GAIN_AUTO) snprintf(label, sizeof(label), "Auto  (adjusts while recording)");
+        if (GAIN_CHOICES[i] == GAIN_AUTO) snprintf(label, sizeof(label), v.gainOfUltrasound ? "Auto  (follows what you hear)" : "Auto  (adjusts while recording)");
         else snprintf(label, sizeof(label), "%d dB%s", GAIN_CHOICES[i], GAIN_CHOICES[i] == 54 ? "  (quiet places)" : GAIN_CHOICES[i] == 0 ? "  (very loud)" : "");
         drawText(x + 56, iy + 26, &Text22, label, fg);
-        if (GAIN_CHOICES[i] == v.gainSetting) canvas->fillCircle(x + 34, iy + 18, 5, fg);
+        if (GAIN_CHOICES[i] == (v.gainOfUltrasound ? v.detectorGain : v.gainSetting)) canvas->fillCircle(x + 34, iy + 18, 5, fg);
     }
 }
 
@@ -2811,8 +2952,8 @@ static void drawMenu(const ViewState &v) {
     const int w = SW - 2 * MARGIN - 16, x = (SW - w) / 2;
     dialogBox(y, h);
     char title[32];
-    snprintf(title, sizeof(title), "Moment %d", moment.number);
-    drawText(x + 24, y + 46, &Bold32, title, INK);
+    momentName(moment, title, sizeof(title));
+    drawText(x + 24, y + 46, fittingFont(title, w - 24 - 52, &Bold32, &Bold27, &Bold22), title, INK);
     if (first > 0) canvas->fillTriangle(x + w - 36, y + 44, x + w - 44, y + 54, x + w - 28, y + 54, INK); // more above
     if (first + visible < items) canvas->fillTriangle(x + w - 36, y + h - 10, x + w - 44, y + h - 20, x + w - 28, y + h - 20, INK); // more below
 
@@ -3019,7 +3160,7 @@ static void drawFooter(const ViewState &v) {
         menuKeys = false;
     } else if (v.screen == SCREEN_SETTINGS) {
         // In the order of SettingsRow
-        static const char *const presses[SET_ROWS] = {"Change", "Turn on or off", "Change", "Change", "Open", "Start", "Start", "Sync now", "Hide", "Start", "Start", "Format...", "How", "Reset...", "Open"};
+        static const char *const presses[SET_ROWS] = {"Change", "Turn on or off", "Change", "Change", "Change", "Open", "Start", "Start", "Sync now", "Hide", "Start", "Start", "Format...", "How", "Reset...", "Open"};
         rocker[nr++] = {HINT_UPDOWN, "Select"};
         rocker[nr++] = {HINT_CLICK, v.selected == ROW_BACK ? "Back" : presses[settingsRowAt(v.settingsAdvanced, v.selected)]};
         rocker[nr++] = {HINT_HOLD_CLICK, "Hold: back"};
@@ -3065,6 +3206,14 @@ static void drawFooter(const ViewState &v) {
             else if (editCheck(v.editDay, v.editTime, v.editDaily, (int64_t)v.clockMinute * 60, start) == EDIT_OK) rocker[nr++] = {HINT_CLICK, "Save"};
             if (v.selected != EDIT_SAVE) rocker[nr++] = {HINT_HOLD_CLICK, "Hold: back"};
         }
+    } else if (v.screen == SCREEN_DETECTOR) {
+        bool tuning = v.detectorMode == DETECT_HETERODYNE;
+        rocker[nr++] = {HINT_UPDOWN, tuning ? "Frequency" : "Slower or faster"};
+        rocker[nr++] = {HINT_CLICK, v.detectorRecording ? "Stop" : "Record"};
+        rocker[nr++] = {HINT_HOLD_CLICK, "Hold: back"};
+        keys[nk++] = {HINT_BOOT, tuning ? "Stretching" : "Heterodyne"};
+        keys[nk++] = {HINT_PWR, "Hold 1 s"};
+        menuKeys = false;
     } else if (v.screen == SCREEN_CALENDAR) {
         rocker[nr++] = {HINT_UPDOWN, "Day"};
         rocker[nr++] = {HINT_CLICK, v.selected == ROW_BACK ? "Back" : "Open day"};
@@ -3074,7 +3223,7 @@ static void drawFooter(const ViewState &v) {
         rocker[nr++] = {HINT_CLICK, "Stop"}; // the hold hint is back once stopped (its row would overflow)
     } else if (v.selected < 0) {
         rocker[nr++] = {HINT_UPDOWN, "Select"};
-        rocker[nr++] = {HINT_CLICK, v.screen == SCREEN_DAY ? "Back" : v.selected == ROW_LIBRARY ? "Open library" : "Open calendar"};
+        rocker[nr++] = {HINT_CLICK, v.screen == SCREEN_DAY ? "Back" : v.selected == ROW_LIBRARY ? "Open library" : v.selected == ROW_DETECTOR ? "Listen to ultrasound" : "Open calendar"};
     } else if (v.screen == SCREEN_LIST && v.selected == ROW_NEXT_SCHEDULED && v.scheduleCount > 0) {
         rocker[nr++] = {HINT_UPDOWN, "Select"};
         rocker[nr++] = {HINT_CLICK, "All scheduled"};
@@ -3176,6 +3325,7 @@ static void render(const ViewState &v) {
         case SCREEN_UPDATE: drawUpdate(v); break;
         case SCREEN_READER: drawReader(v); break;
         case SCREEN_SCHEDULE_EDIT: drawScheduleEdit(v); break;
+        case SCREEN_DETECTOR: drawDetector(v); break;
         }
         switch (v.overlay) {
         case OVERLAY_MENU: drawMenu(v); break;
@@ -3200,24 +3350,59 @@ static void pushPartial(const ViewState &v) {
                   start, v.screen, v.selected, v.momentCount, v.audio, v.overlay);
     // The whole buffer every time: a sub-window made the panel show the band in
     // the wrong place, and the transfer is only ~40 ms of the ~0.5 s update
+    audioDetectorIgnore(true);
     EPD_3IN97_Display_Partial(canvas->getBuffer(), 0, 0, EPD_3IN97_WIDTH, EPD_3IN97_HEIGHT);
+    audioDetectorIgnore(false);
     Serial.printf("[display] partial refresh took %lu ms\n", millis() - start);
 }
+
+static int cleans = 0; // gentle cleans (pushClean) since the last full refresh
 
 static void pushFull() {
     uint32_t start = millis();
     fullRefreshRunning = true;
+    audioDetectorIgnore(true);
     EPD_3IN97_Init();
     EPD_3IN97_Display_Base(canvas->getBuffer()); // writes both panel buffers, which partial refreshes build on
+    audioDetectorIgnore(false);
     fullRefreshRunning = false;
+    cleans = 0;
     Serial.printf("[display] %lu ms: full refresh took %lu ms\n", start, millis() - start);
+}
+
+// Clears the remains of earlier pictures without the black and white flashes
+// of a full refresh. The panel is told that it shows the opposite of the new
+// picture: a partial refresh, which leaves alone the dots that don't change,
+// then drives every dot, once and straight to its colour. It takes about half
+// a second at any temperature, where the full one takes 2.2 to 5.5 s.
+// It pushes the ink one way only, where a full refresh goes back and forth, so
+// after CLEANS_BEFORE_FULL of these in a row comes a full one. Going to sleep
+// is always a full one, and starts the count again.
+static const int CLEANS_BEFORE_FULL = 8;
+
+static void pushClean() {
+    if (!asleepFrame || cleans >= CLEANS_BEFORE_FULL) {
+        pushFull();
+        return;
+    }
+    uint32_t start = millis();
+    const uint8_t *frame = canvas->getBuffer();
+    asleepFrameValid = false; // only of use while asleep, so its memory serves here
+    for (size_t i = 0; i < FRAME_BYTES; i++) asleepFrame[i] = ~frame[i];
+    fullRefreshRunning = true;
+    audioDetectorIgnore(true);
+    EPD_3IN97_Display_Partial_From(asleepFrame, frame);
+    audioDetectorIgnore(false);
+    fullRefreshRunning = false;
+    cleans++;
+    Serial.printf("[display] %lu ms: gentle clean %d took %lu ms\n", start, cleans, millis() - start);
 }
 
 // Waking from the sleep screen: a partial refresh from the picture the panel
 // still shows. It takes about half a second at any temperature, where a full
 // refresh takes 2.2 s in a warm room and 5.5 s in the cold. The init's
 // hardware reset is what ends the panel's deep sleep. What the partial refresh
-// leaves of the sleep screen, the idle full refresh clears a little later.
+// leaves of the sleep screen, the idle clean (pushClean) clears a little later.
 static void pushWake() {
     uint32_t start = millis();
     EPD_3IN97_Init();
@@ -3278,12 +3463,15 @@ static void displayTask(void *) {
             playPartials = 0;
         } else if (recording && (shown.audio == AUDIO_RECORDING || shown.quickRecord)) {
             pushed = false; // keep the panel still while recording; see drawRecordingView
+        } else if (v.detectorRecording && shown.detectorRecording && v.overlay == shown.overlay && v.detectorMode == shown.detectorMode &&
+                   v.detectorKHz == shown.detectorKHz && v.detectorSlower == shown.detectorSlower) {
+            pushed = false; // the same while the ultrasound mode records: only a change made by hand is drawn
         } else if (v.screen == SCREEN_USB_MIC && shown.screen == SCREEN_USB_MIC && v.gainSetting == shown.gainSetting) {
             pushed = false; // the same while the microphone streams; a gain change is worth one refresh
         } else if (changed && !recording && v.screen == SCREEN_READER && v.readerPage != shown.readerPage &&
-                   partials >= READER_FULL_REFRESH_EVERY) {
-            render(v); // text ghosts; a full refresh every few pages keeps it crisp
-            pushFull();
+                   partials >= READER_FULL_REFRESH_EVERY && !readerHeld) { // not while the pages run: the first one after that gets it
+            render(v); // text ghosts; a clean every few pages keeps it crisp
+            pushClean();
             shown = v;
             partials = playPartials = 0;
         } else if (changed) {
@@ -3300,7 +3488,7 @@ static void displayTask(void *) {
             if (playing && !wasPlaying) playPartials = 0;
             bool greyed = wasPlaying && playPartials >= (playing ? PLAYING_FULL_REFRESH_EVERY : PLAYED_FULL_REFRESH_AFTER);
             if (greyed && !recording) {
-                pushFull();
+                pushClean();
                 partials = playPartials = 0;
             } else {
                 pushPartial(v);
@@ -3311,7 +3499,7 @@ static void displayTask(void *) {
             shown = v;
         } else if (partials >= FULL_REFRESH_EVERY && v.audio == AUDIO_IDLE && !v.quickRecord && v.overlay == OVERLAY_NONE &&
                    millis() - lastActivity > FULL_REFRESH_IDLE_MS) {
-            pushFull();
+            pushClean();
             partials = playPartials = 0;
         } else {
             pushed = false;
@@ -3331,6 +3519,9 @@ void uiStart() {
         Preferences prefs;
         prefs.begin("zvukopis", true);
         showGuide = prefs.getBool("guide", true);
+#ifdef GUIDE_ALWAYS // a test build
+        showGuide = true;
+#endif
         wokenOnce = prefs.getBool("woken", false);
         spectrumScale = min((int)prefs.getUChar("scale", 0), SCALE_COUNT - 1);
         prefs.end();
@@ -3460,7 +3651,8 @@ static void handleOverlay(ButtonEvent event) {
                 esp_restart();
             }
         } else if (overlay == OVERLAY_GAIN) {
-            audioSetMicGain(GAIN_CHOICES[overlayChoice]);
+            if (gainOfUltrasound) audioSetDetectorGain(GAIN_CHOICES[overlayChoice]);
+            else audioSetMicGain(GAIN_CHOICES[overlayChoice]);
             overlay = OVERLAY_NONE;
         } else if (overlay == OVERLAY_VARISPEED) {
             // Sets one of the two and stays open for the other
@@ -3530,19 +3722,26 @@ static void closeSettings() {
     showScreen(menuFrom, menuFromSelected);
 }
 
+// From a header button, or from the first row, to the next button that is
+// shown: -1 goes up and to the left, +1 back down to the first row
+static int headerButtonNext(int from, int direction) {
+    for (int row = from + direction; row < 0 && row >= ROW_DETECTOR; row += direction) {
+        if (row == ROW_CALENDAR ? momentCount() > 0 : row == ROW_LIBRARY ? libraryCount() > 0 : audioDetectorAvailable()) return row;
+    }
+    return direction > 0 ? 0 : from;
+}
+
 static void handleList(ButtonEvent event) {
     bool scheduled = scheduleCount() > 0;
     int first = firstMomentRow(scheduled);
     switch (event) {
     case BTN_UP:
         // Up from the top row reaches the header buttons that are shown
-        if (selected == 0 && momentCount() == 0 && libraryCount() > 0) selected = ROW_LIBRARY;
-        else if (selected == ROW_CALENDAR && libraryCount() > 0) selected = ROW_LIBRARY;
-        else if (selected == 0 && momentCount() > 0) selected = ROW_CALENDAR;
-        else if (selected > 0) selected = selected - 1;
+        if (selected > 0) selected = selected - 1;
+        else selected = headerButtonNext(selected, -1);
         break;
     case BTN_DOWN:
-        if (selected == ROW_LIBRARY) selected = momentCount() > 0 ? ROW_CALENDAR : 0;
+        if (selected < 0) selected = headerButtonNext(selected, 1);
         else if (selected < first + momentCount() - 1) selected = selected + 1;
         break;
     case BTN_CLICK:
@@ -3552,6 +3751,7 @@ static void handleList(ButtonEvent event) {
         if (audioState() == AUDIO_PLAYING) audioStopPlayback();
         else if (selected == ROW_LIBRARY) showScreen(SCREEN_LIBRARY, libraryCount() > 0 ? 0 : ROW_BACK);
         else if (selected == ROW_CALENDAR) openCalendar();
+        else if (selected == ROW_DETECTOR) showScreen(SCREEN_DETECTOR, 0); // uiTick starts the sound
         else if (selected == 0) audioStartRecording();
         else if (selected < first) openSchedule(SCREEN_LIST);
         else togglePlay(selected - first);
@@ -3860,13 +4060,46 @@ static void handleLibrary(ButtonEvent event) {
     }
 }
 
+// Up or down held in a document: after half a second the pages run, five a
+// second, and after three more seconds twelve. The panel shows as many of them
+// as it can, about two a second, each with its page number.
+static uint32_t readerHeldSince = 0, readerRanAt = 0;
+static const uint32_t READER_RUN_AFTER_MS = 500, READER_RUN_EVERY_MS = 200;
+static const uint32_t READER_RUN_FAST_AFTER_MS = 3500, READER_RUN_FAST_EVERY_MS = 80;
+static const uint32_t READER_RUN_MAX_MS = 60000; // a release that never came must not turn pages for ever
+
+// The page is remembered when the run is over, not at every page of it
+static void readerRunEnd() {
+    if (!readerHeld) return;
+    readerHeld = 0;
+    if (screen == SCREEN_READER) librarySetLastPage(readerDocument.fileName, readerPage);
+}
+
+static void readerTick() {
+    if (!readerHeld) return;
+    uint32_t now = millis(), held = now - readerHeldSince;
+    AudioState audio = audioState();
+    if (screen != SCREEN_READER || sleeping || overlay != OVERLAY_NONE || audio == AUDIO_RECORDING || held > READER_RUN_MAX_MS) {
+        readerRunEnd();
+        return;
+    }
+    if (held < READER_RUN_AFTER_MS || now - readerRanAt < (held < READER_RUN_FAST_AFTER_MS ? READER_RUN_EVERY_MS : READER_RUN_FAST_EVERY_MS)) return;
+    int page = readerPage + readerHeld;
+    if (page < 0 || (uint32_t)page >= pageTotal) return; // at its end: it waits there for the release
+    readerRanAt = now;
+    readerPage = page;
+    lastActivity = now;
+}
+
 static void handleReader(ButtonEvent event) {
     int page = readerPage;
     switch (event) {
     case BTN_UP:
-        if (page > 0) page--;
-        break;
     case BTN_DOWN:
+        readerHeld = event == BTN_UP ? -1 : 1;
+        readerHeldSince = readerRanAt = millis();
+        page = constrain(page + readerHeld, 0, (int)pageTotal - 1);
+        break;
     case BTN_CLICK:
         if ((uint32_t)page + 1 < pageTotal) page++;
         break;
@@ -3947,10 +4180,12 @@ static void handleSettings(ButtonEvent event) {
             openOverlay(OVERLAY_VARISPEED, current);
             break;
         }
-        case SET_GAIN: {
-            int current = 0;
+        case SET_GAIN:
+        case SET_ULTRASOUND: {
+            gainOfUltrasound = settingsRowAt(settingsAdvanced, selected) == SET_ULTRASOUND;
+            int now = gainOfUltrasound ? audioDetectorGain() : audioMicGainSetting(), current = 0;
             for (int i = 0; i < GAIN_CHOICE_COUNT; i++) {
-                if (GAIN_CHOICES[i] == audioMicGainSetting()) current = i;
+                if (GAIN_CHOICES[i] == now) current = i;
             }
             openOverlay(OVERLAY_GAIN, current);
             break;
@@ -4013,6 +4248,63 @@ static void leaveTransfer() {
     showScreen(SCREEN_SETTINGS, settingsPlace((SettingsRow)transferRow));
 }
 
+// Up or down held on the ultrasound screen: the tuning runs on
+static int detectorHeld = 0; // direction, 0 when none is held
+static uint32_t detectorHeldSince = 0, detectorRanAt = 0;
+static const uint32_t DETECTOR_RUN_AFTER_MS = 400, DETECTOR_RUN_EVERY_MS = 100, DETECTOR_RUN_MAX_MS = 6000;
+
+static void handleDetector(ButtonEvent event) {
+    switch (event) {
+    case BTN_UP:
+    case BTN_DOWN:
+        detectorHeld = event == BTN_UP ? 1 : -1;
+        detectorHeldSince = detectorRanAt = millis();
+        audioDetectorStep(detectorHeld);
+        break;
+    case BTN_CLICK:
+        audioDetectorRecord(!audioDetectorRecording());
+        break;
+    case BTN_MENU: // not Settings, here
+        audioDetectorSetMode(audioDetectorMode() == DETECT_HETERODYNE ? DETECT_STRETCH : DETECT_HETERODYNE);
+        break;
+    case BTN_LONG_CLICK:
+        showScreen(SCREEN_LIST, 0); // uiTick stops the sound, and with it a recording, which is kept
+        break;
+    default:
+        break;
+    }
+}
+
+// The sound goes with the screen. It starts when the screen is shown, and
+// again after anything that took its place (a scheduled recording, Settings),
+// and stops when the screen is left.
+static void detectorTick() {
+    static uint32_t askedAt = 0;
+    static bool wasOpen = false;
+    bool open = screen == SCREEN_DETECTOR && !sleeping;
+    AudioState audio = audioState();
+    if (open && !wasOpen) askedAt = 0;
+    if (!open && wasOpen) audioDetectorSave();
+    wasOpen = open;
+    if (open ? audio == AUDIO_IDLE : audio == AUDIO_DETECTOR) {
+        // Carried out within some tens of ms; asked again only when it was not
+        if (!askedAt || millis() - askedAt > 2000) {
+            askedAt = millis() | 1;
+            if (open) audioDetectorStart();
+            else audioDetectorStop();
+        }
+    } else {
+        askedAt = 0;
+    }
+    uint32_t now = millis();
+    if (!open || now - detectorHeldSince > DETECTOR_RUN_MAX_MS) detectorHeld = 0;
+    if (detectorHeld && audioDetectorMode() == DETECT_HETERODYNE && now - detectorHeldSince >= DETECTOR_RUN_AFTER_MS &&
+        now - detectorRanAt >= DETECTOR_RUN_EVERY_MS) {
+        detectorRanAt = now;
+        audioDetectorStep(detectorHeld);
+    }
+}
+
 static void handleEvent(ButtonEvent event) {
     AudioState audio = audioState();
     Serial.printf("[ui] %lu ms: %s (screen %d, selected %d, audio %d, overlay %d)\n",
@@ -4032,6 +4324,8 @@ static void handleEvent(ButtonEvent event) {
         tiltHeldSince = millis();
         return;
     }
+    detectorHeld = 0;
+    readerRunEnd();
     editHeld = 0; // any key ends a value's run in the schedule editor, its own release among them
     if (batteryEmptyPage) {
         // A key after that page: the board stayed on after all (USB came just
@@ -4059,6 +4353,7 @@ static void handleEvent(ButtonEvent event) {
     }
     if (event == BTN_POWER) {
         if (screen == SCREEN_TRANSFER) leaveTransfer();
+        if (screen == SCREEN_DETECTOR) showScreen(SCREEN_LIST, 0); // it doesn't go on by itself after waking
         overlay = OVERLAY_NONE;
         sleepRequested = true;
         return;
@@ -4089,7 +4384,11 @@ static void handleEvent(ButtonEvent event) {
         return;
     }
     if (audio == AUDIO_FORMATTING) return;
-    // The Settings button (BOOT on the board) opens the menu from anywhere, and
+    if (event == BTN_MENU && screen == SCREEN_DETECTOR) {
+        handleDetector(event);
+        return;
+    }
+    // The Settings button (BOOT on the board) opens the menu from almost anywhere, and
     // closes it again, also from the screens that belong to it
     if (event == BTN_MENU) {
         // The schedule editor is left first, as by its Back button, on both
@@ -4121,6 +4420,7 @@ static void handleEvent(ButtonEvent event) {
         if (event == BTN_CLICK || event == BTN_LONG_CLICK) showScreen(SCREEN_SETTINGS, settingsPlace(SET_UPDATE));
         break;
     case SCREEN_READER: handleReader(event); break;
+    case SCREEN_DETECTOR: handleDetector(event); break;
     case SCREEN_SPECTRUM:
         if (event == BTN_UP) {
             if (spectrumContrast < CONTRAST_LEVELS - 1) spectrumContrast = spectrumContrast + 1; // more
@@ -4240,11 +4540,15 @@ void uiTick() {
     }
 
     // Wi-Fi and the USB drive need the chip awake
-    bool busy = audioState() != AUDIO_IDLE || screen == SCREEN_TRANSFER || screen == SCREEN_CARD_READER || screen == SCREEN_USB_MIC;
+    detectorTick();
+    readerTick();
+    bool busy = (audioState() != AUDIO_IDLE && audioState() != AUDIO_DETECTOR) || audioDetectorRecording() || screen == SCREEN_TRANSFER || screen == SCREEN_CARD_READER || screen == SCREEN_USB_MIC;
     if (busy) lastActivity = millis();
-    if (millis() - lastActivity > AUTO_SLEEP_MS) {
-        Serial.printf("[ui] idle for %lu s, going to sleep\n", AUTO_SLEEP_MS / 1000);
+    uint32_t sleepAfter = screen == SCREEN_DETECTOR ? DETECTOR_SLEEP_MS : AUTO_SLEEP_MS;
+    if (millis() - lastActivity > sleepAfter) {
+        Serial.printf("[ui] idle for %lu s, going to sleep\n", sleepAfter / 1000);
         lastActivity = millis();
+        if (screen == SCREEN_DETECTOR) showScreen(SCREEN_LIST, 0);
         overlay = OVERLAY_NONE;
         sleepRequested = true;
     }
@@ -4262,7 +4566,7 @@ void uiRequestScreenshot() { screenshotRequested = true; }
 bool uiReadyToNap(uint32_t since) {
     (void)since;
     if (sleeping || overlay != OVERLAY_NONE || audioState() != AUDIO_IDLE) return false;
-    if (screen == SCREEN_TRANSFER || screen == SCREEN_CARD_READER || screen == SCREEN_USB_MIC) return false;
+    if (screen == SCREEN_TRANSFER || screen == SCREEN_CARD_READER || screen == SCREEN_USB_MIC || screen == SCREEN_DETECTOR) return false;
     // An analysis still being worked out; one that found no memory has ended
     if (screen == SCREEN_SPECTRUM && !spectrumResult(spectrumMoment) && !spectrumFailed(spectrumMoment)) return false;
     if (!displayTaskHandle) return false;
