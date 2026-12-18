@@ -28,11 +28,13 @@ static const uint32_t MOMENT_CHUNK_VERSION = 2;
 static const uint32_t CHUNK_NORMALIZED = 0x10000;
 static const uint32_t CHUNK_ULTRASONIC = 0x20000; // another: recorded in the ultrasound mode
 static const uint32_t CHUNK_TIMELAPSE = 0x40000;  // the merged recordings of a timelapse
-// The top 13 bits: the series of a recording that waits to be merged (Moment.series)
+// The top 13 bits: the series of a recording that waits to be merged
+// (Moment.series). An ultrasonic moment or a timelapse is never one of those,
+// and has its own number there (Moment.count)
 static const int CHUNK_SERIES_SHIFT = 19;
 static uint32_t chunkFlags(const Moment &moment) {
     return (moment.normalized ? CHUNK_NORMALIZED : 0) | (moment.ultrasonic ? CHUNK_ULTRASONIC : 0) | (moment.timelapse ? CHUNK_TIMELAPSE : 0) |
-           ((uint32_t)(moment.series & 0x1FFF) << CHUNK_SERIES_SHIFT);
+           ((uint32_t)((moment.ultrasonic || moment.timelapse ? moment.count : moment.series) & 0x1FFF) << CHUNK_SERIES_SHIFT);
 }
 
 static bool mounted = false;
@@ -563,7 +565,8 @@ static HeaderKind readMomentHeader(File &f, Moment &moment) {
             moment.normalized = (extra.version & CHUNK_NORMALIZED) != 0;
             moment.ultrasonic = (extra.version & CHUNK_ULTRASONIC) != 0;
             moment.timelapse = (extra.version & CHUNK_TIMELAPSE) != 0;
-            moment.series = extra.version >> CHUNK_SERIES_SHIFT;
+            moment.series = moment.ultrasonic || moment.timelapse ? 0 : extra.version >> CHUNK_SERIES_SHIFT;
+            moment.count = moment.ultrasonic || moment.timelapse ? extra.version >> CHUNK_SERIES_SHIFT : 0;
             moment.recordedAt = extra.recordedAt;
             moment.gain = extra.gain;
             memcpy(moment.waveform, extra.waveform, WAVEFORM_BINS);
@@ -785,6 +788,10 @@ static bool updateChunk(const char *path, const Moment &moment) {
         if (f.read((uint8_t *)&extra, sizeof(extra)) != sizeof(extra)) return false;
         extra.number = moment.number;
         if (moment.normalized) extra.version |= CHUNK_NORMALIZED;
+        // The number of an ultrasonic moment or a timelapse among its kind, when it was given one since
+        if ((moment.ultrasonic || moment.timelapse) && moment.count) {
+            extra.version = (extra.version & ((1u << CHUNK_SERIES_SHIFT) - 1)) | ((uint32_t)(moment.count & 0x1FFF) << CHUNK_SERIES_SHIFT);
+        }
         extra.gain = moment.gain;
         memcpy(extra.waveform, moment.waveform, WAVEFORM_BINS);
         extra.tag = moment.tag;

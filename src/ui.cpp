@@ -373,7 +373,8 @@ struct EditRepeat {
     uint8_t repeat, every;
     const char *name;
 };
-static const EditRepeat EDIT_REPEATS[] = {{REPEAT_ONCE, 0, "Once"}, {REPEAT_DAILY, 0, "Every day"}, {REPEAT_INTERVAL, 15, "Every 15 min"},
+static const EditRepeat EDIT_REPEATS[] = {{REPEAT_ONCE, 0, "Once"}, {REPEAT_DAILY, 0, "Every day"}, {REPEAT_INTERVAL, 5, "Every 5 min"},
+                                          {REPEAT_INTERVAL, 10, "Every 10 min"}, {REPEAT_INTERVAL, 15, "Every 15 min"},
                                           {REPEAT_INTERVAL, 30, "Every 30 min"}, {REPEAT_INTERVAL, 60, "Every hour"}, {REPEAT_INTERVAL, 120, "Every 2 hours"}};
 static const int EDIT_REPEAT_COUNT = sizeof(EDIT_REPEATS) / sizeof(EDIT_REPEATS[0]);
 // For how long recordings at intervals go on, in minutes: an hour to a week
@@ -384,7 +385,7 @@ static const int EDIT_SPAN_COUNT = sizeof(EDIT_SPANS) / sizeof(EDIT_SPANS[0]);
 // and then the minutes.
 enum EditPart { PART_NONE, PART_VALUE, PART_HOURS, PART_MINUTES };
 // The lengths the web interface offers (LENGTHS in transfer.cpp)
-static const int EDIT_LENGTHS[] = {30, 60, 120, 300, 600, 1800, 3600, 7200, 14400, 28800, 43200};
+static const int EDIT_LENGTHS[] = {10, 30, 60, 120, 300, 600, 1800, 3600, 7200, 14400, 28800, 43200};
 static const int EDIT_LENGTH_COUNT = sizeof(EDIT_LENGTHS) / sizeof(EDIT_LENGTHS[0]);
 static const int EDIT_DAYS_AHEAD = 365;   // the last day that can be chosen, counted from today
 static const int EDIT_LAST_DAY = 20371231; // ... and the clock's own last day (CLOCK_LATEST)
@@ -2841,8 +2842,10 @@ static void drawDeleteDialog(const ViewState &v) {
     int index = momentIndexByNumber(v.menuMoment);
     Moment moment;
     if (!momentGet(index, moment)) return;
-    char title[32], detail[48], duration[12];
-    snprintf(title, sizeof(title), moment.ultrasonic ? "Delete ultrasonic moment %d?" : "Delete Moment %d?", moment.number);
+    char title[40], name[32], detail[48], duration[12];
+    momentName(moment, name, sizeof(name));
+    if (moment.ultrasonic && !moment.timelapse) name[0] = 'u'; // "Delete ultrasonic moment 3?"
+    snprintf(title, sizeof(title), "Delete %s?", name);
     formatTime(duration, sizeof(duration), momentSeconds(moment));
     snprintf(detail, sizeof(detail), "%s  -  can't be undone", duration);
     drawConfirm(v, [] { iconTrash(SW / 2, CONFIRM_Y + 58); }, title, detail, "Delete");

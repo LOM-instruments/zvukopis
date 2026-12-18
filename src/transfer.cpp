@@ -495,7 +495,7 @@ if($('ssid')&&firstTab==='settings')scan();else if($('ssid'))ssidChanged();
 </script></body></html>)";
 
 static const int GAIN_STEPS[] = {GAIN_AUTO, 18, 24, 30, 36, 42, 48, 54};
-static const int LENGTHS[] = {30, 60, 120, 300, 600, 1800, 3600, 7200, 14400, 28800, 43200};
+static const int LENGTHS[] = {10, 30, 60, 120, 300, 600, 1800, 3600, 7200, 14400, 28800, 43200};
 
 // What the page is put together in. These were arrays on the stack of the
 // task, over 4 KB of its 8; now they are in PSRAM for as long as one page
@@ -723,7 +723,7 @@ static void sendSchedule(char *buf, size_t len) {
     // Once, every day, or at intervals: a short recording again and again, for
     // as long as the second list says (the choices of the editor on the device)
     server.sendContent("</select></label><label><select id=rep onchange=repChanged()><option value=0>once<option value=day>every day"
-                       "<option value=15>every 15 min<option value=30>every 30 min<option value=60>every hour<option value=120>every 2 hours</select></label>"
+                       "<option value=5>every 5 min<option value=10>every 10 min<option value=15>every 15 min<option value=30>every 30 min<option value=60>every hour<option value=120>every 2 hours</select></label>"
                        "<label id=spanl hidden>for <select id=span onchange=planText()><option value=60>1 h<option value=180>3 h<option value=360>6 h<option value=720>12 h"
                        "<option value=1440 selected>24 h<option value=2880>2 days<option value=4320>3 days<option value=10080>7 days</select></label>"
                        "<label id=mergel hidden><input type=checkbox id=merge onchange=planText()> merge after the last recording</label>"

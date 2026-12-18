@@ -52,6 +52,8 @@ struct Moment {
     uint8_t ultrasonic;              // recorded in the ultrasound mode: what was heard there, not the microphone's own sound
     uint8_t timelapse;               // the recordings of a timelapse, merged ("Timelapse N")
     uint16_t series;                 // one recording of a timelapse still to be merged: its series (scheduleSeries), else 0
+    uint16_t count;                  // an ultrasonic moment or a timelapse: its number among its own kind, 1 to 8191, which its name
+                                     // carries. 0: named by `number` (the other moments, and those of older firmware)
 };
 
 enum AudioState {
