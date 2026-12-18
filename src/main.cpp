@@ -260,16 +260,18 @@ static bool scheduleTick() {
         // Right after the request the audio task may not have started yet
         AudioState a = audioState();
         if (a == AUDIO_RECORDING || a == AUDIO_SAVING || millis() - scheduledAt < 1000) return true;
-        scheduleDone(scheduledStart, now);
+        // The last recording of a timelapse: all of them are merged now
+        audioMergeSeries(scheduleDone(scheduledStart, now));
         scheduledStart = 0;
-        return false;
+        return audioMerging();
     }
+    if (audioMerging()) return true; // as a recording being saved: nothing else, and no sleep, until it is done
     // Entries whose time passed unrecorded (the board was off, say) are dropped,
     // or moved on a day when they repeat
     Schedule s;
     while (scheduleGet(0, s) && s.start + s.seconds <= now) {
         Serial.println("[schedule] missed one");
-        scheduleDone(s.start, now);
+        audioMergeSeries(scheduleDone(s.start, now)); // a timelapse that ended while the board was off: what it did record
     }
     int index;
     if (!scheduleNext(now, s, index) || now < s.start || !uiCanRecord()) return false;
@@ -279,7 +281,7 @@ static bool scheduleTick() {
     if (a == AUDIO_PLAYING) audioStopPlayback();
     uint32_t seconds = (uint32_t)(s.start + s.seconds - now);
     Serial.printf("[schedule] recording for %lu s\n", seconds);
-    audioStartRecording(seconds);
+    audioStartRecording(seconds, scheduleSeries(s));
     scheduledStart = s.start;
     scheduledAt = millis();
     return true;
@@ -746,7 +748,7 @@ void loop() {
             Schedule s = {};
             s.start = time(nullptr) + 15;
             s.seconds = 5;
-            s.repeat = REPEAT_INTERVAL;
+            s.repeat = REPEAT_TIMELAPSE;
             s.everyMinutes = 1;
             s.left = 3;
             Serial.printf("[serial] interval recordings %s\n", scheduleAdd(s) ? "added" : "refused");

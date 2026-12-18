@@ -50,6 +50,8 @@ struct Moment {
     uint8_t micGainAuto;             // ... and whether that was auto gain
     uint8_t normalized;              // its sound has been normalized: asked again, nothing is done to it
     uint8_t ultrasonic;              // recorded in the ultrasound mode: what was heard there, not the microphone's own sound
+    uint8_t timelapse;               // the recordings of a timelapse, merged ("Timelapse N")
+    uint16_t series;                 // one recording of a timelapse still to be merged: its series (scheduleSeries), else 0
 };
 
 enum AudioState {
@@ -71,7 +73,14 @@ bool audioInit();
 // The request carries that moment's number, and the audio task finds the
 // moment by it, wherever the list has moved it to meanwhile. Delete and tag
 // are not carried out while a recording runs: the card work would cost it sound.
-void audioStartRecording(uint32_t seconds = MAX_RECORDING_SECONDS); // until stopped, or what fits
+// until stopped, or what fits. `series`: the recording is one of a timelapse (scheduleSeries)
+void audioStartRecording(uint32_t seconds = MAX_RECORDING_SECONDS, uint16_t series = 0);
+// Merges the recordings of that series into one new moment, oldest first,
+// with a short fade at each join and a marker there that carries the time,
+// and then removes them. Only recordings made for the series are taken; the
+// others on the card stay. Nothing is removed unless the merged file is whole.
+void audioMergeSeries(uint16_t series);
+bool audioMerging(); // asked for and not done yet
 void audioStopRecording();
 void audioCancelRecording(); // stops and discards it
 void audioPlay(int index);

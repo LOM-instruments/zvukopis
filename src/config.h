@@ -51,7 +51,9 @@ static const uint32_t MAX_SCHEDULE_SECONDS = 24 * 3600;
 // set number of times: one minute every fifteen for a day, say. It is how
 // sound is sampled over days for acoustic indices, without a card full of
 // one long file.
-enum ScheduleRepeat : uint8_t { REPEAT_ONCE = 0, REPEAT_DAILY = 1, REPEAT_INTERVAL = 2 };
+// A timelapse is recordings at intervals that are merged into one moment
+// after the last of them (audioMergeSeries).
+enum ScheduleRepeat : uint8_t { REPEAT_ONCE = 0, REPEAT_DAILY = 1, REPEAT_INTERVAL = 2, REPEAT_TIMELAPSE = 3 };
 
 struct Schedule {
     int64_t start;    // UTC; of an interval entry, the next recording's
@@ -74,9 +76,17 @@ struct Schedule {
 // such a version could not save.
 static const int SCHEDULE_MAX_LEFT = 2000; // interval entries: the most recordings one can hold
 
+// Recordings at intervals, merged at the end or not
+static inline bool scheduleAtIntervals(const Schedule &s) { return s.repeat == REPEAT_INTERVAL || s.repeat == REPEAT_TIMELAPSE; }
 // The start of an interval entry's last recording
 static inline int64_t scheduleLastStart(const Schedule &s) {
-    return s.repeat == REPEAT_INTERVAL ? s.start + (int64_t)(s.left - 1) * s.everyMinutes * 60 : s.start;
+    return scheduleAtIntervals(s) ? s.start + (int64_t)(s.left - 1) * s.everyMinutes * 60 : s.start;
+}
+// What the recordings of a timelapse are told by when they are merged, 1 to
+// 8191 (0 for every other entry): made from the start of the last one, which
+// stays the same while the entry moves on from recording to recording
+static inline uint16_t scheduleSeries(const Schedule &s) {
+    return s.repeat == REPEAT_TIMELAPSE ? (uint16_t)((uint64_t)(scheduleLastStart(s) / 60) % 8191 + 1) : 0;
 }
 static_assert(sizeof(Schedule) == 16, "the saved schedule list depends on this layout");
 
@@ -94,4 +104,6 @@ bool scheduleNext(time_t now, Schedule &out, int &index);
 // missed): removes it, or moves a daily one to its next day and an interval
 // one to its next start (until it has made its last), also when the
 // recording was stopped before its time was up
-void scheduleDone(int64_t start, time_t now);
+// Returns the series of a timelapse that has made its last recording with
+// this (scheduleSeries), for merging; 0 otherwise.
+uint16_t scheduleDone(int64_t start, time_t now);

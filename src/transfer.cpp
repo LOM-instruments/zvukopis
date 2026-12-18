@@ -418,8 +418,8 @@ function addSchedule(){
  if(!d){alert('Choose a date');return}
  if(!/^([01]?[0-9]|2[0-3]):[0-5][0-9](:[0-5][0-9])?$/.test(tm)){alert('Write the time as 24-hour HH:MM, for example 06:30');return}
  const r=$('rep').value;
- post('/schedule/add?date='+d+'&time='+tm+'&seconds='+$('len').value+'&daily='+(r=='day'?1:0)+(r>0?'&every='+r+'&span='+$('span').value:''))}
-function repChanged(){$('spanl').hidden=!($('rep').value>0);planText()}
+ post('/schedule/add?date='+d+'&time='+tm+'&seconds='+$('len').value+'&daily='+(r=='day'?1:0)+(r>0?'&every='+r+'&span='+$('span').value+'&merge='+($('merge').checked?1:0):''))}
+function repChanged(){$('spanl').hidden=$('mergel').hidden=!($('rep').value>0);planText()}
 function words(s){s=+s;const h=Math.floor(s/3600),m=Math.floor(s%3600/60),x=s%60,w=(n,u)=>n?n+' '+u+(n>1?'s':''):'';
  return[w(h,'hour'),w(m,'minute'),w(x,'second')].filter(Boolean).join(' ')}
 function planText(){const o=$('plan');if(!o)return;
@@ -431,6 +431,7 @@ function planText(){const o=$('plan');if(!o)return;
  if(r=='day')s+=' every day at '+hm(t0)+', first on '+day(t0)+'.';
  else if(r>0){const n=Math.max(1,Math.floor($('span').value/r)),last=new Date(t0.getTime()+(n-1)*r*60000);
   s+=' every '+(r==60?'hour':r>60?r/60+' hours':r+' minutes')+', from '+day(t0)+' '+hm(t0)+' until '+day(last)+' '+hm(last)+'. That is '+n+' recording'+(n>1?'s':'')+'.';
+  if($('merge').checked)s+=' After the last one they are merged into one moment, a timelapse of '+words(n*len)+', and the single recordings are removed.';
   if(len>=r*60)s='The length has to be shorter than the interval.';else if(n>MOST)s+=' Zvukopis takes '+MOST+' at most.'}
  else s+=' on '+day(t0)+' at '+hm(t0)+'.';
  o.textContent=s}
@@ -681,12 +682,12 @@ static void sendSchedule(char *buf, size_t len) {
         strftime(when, sizeof(when), "%a %e %b, %H:%M", &local);
         if (s.seconds % 60 == 0) snprintf(length, sizeof(length), "%lu min", (unsigned long)(s.seconds / 60));
         else snprintf(length, sizeof(length), "%lu:%02lu", (unsigned long)(s.seconds / 60), (unsigned long)(s.seconds % 60));
-        char title[40], rest[96] = "";
+        char title[40], rest[112] = "";
         strlcpy(title, when, sizeof(title));
         if (s.repeat == REPEAT_DAILY) {
             strlcpy(title, "Every day", sizeof(title));
             strftime(rest, sizeof(rest), ", at %H:%M, next %a %e %b", &local);
-        } else if (s.repeat == REPEAT_INTERVAL) {
+        } else if (scheduleAtIntervals(s)) {
             // "Every 15 min" and under it "1 min, next 12:15, 96 left, until Sat 19 Dec, 12:00"
             if (s.everyMinutes == 60) strlcpy(title, "Every hour", sizeof(title));
             else if (s.everyMinutes > 60 && s.everyMinutes % 60 == 0) snprintf(title, sizeof(title), "Every %d hours", s.everyMinutes / 60);
@@ -697,7 +698,7 @@ static void sendSchedule(char *buf, size_t len) {
             char next[8], until[40];
             strftime(next, sizeof(next), "%H:%M", &local);
             strftime(until, sizeof(until), "%a %e %b, %H:%M", &lastLocal);
-            snprintf(rest, sizeof(rest), ", next %s, %d left, until %s", next, s.left, until);
+            snprintf(rest, sizeof(rest), ", next %s, %d left, until %s%s", next, s.left, until, s.repeat == REPEAT_TIMELAPSE ? ", then merged" : "");
         }
         snprintf(buf, len, "<tr><td><b>%s</b><br><small>%s%s</small></td>"
                            "<td class=c><button class=ic title=Remove onclick=unschedule(%lld)>%s</button></td></tr>",
@@ -725,6 +726,7 @@ static void sendSchedule(char *buf, size_t len) {
                        "<option value=15>every 15 min<option value=30>every 30 min<option value=60>every hour<option value=120>every 2 hours</select></label>"
                        "<label id=spanl hidden>for <select id=span onchange=planText()><option value=60>1 h<option value=180>3 h<option value=360>6 h<option value=720>12 h"
                        "<option value=1440 selected>24 h<option value=2880>2 days<option value=4320>3 days<option value=10080>7 days</select></label>"
+                       "<label id=mergel hidden><input type=checkbox id=merge onchange=planText()> merge after the last recording</label>"
                        "<button onclick=addSchedule()>Add</button></div>"
                        "<p id=plan style=\"margin:0;padding:14px 20px 12px\"></p>"
                        "<p class=note>At intervals, Zvukopis makes a short recording again and again, for example one minute every 15 minutes for 24 hours. "
@@ -991,7 +993,7 @@ static void handleScheduleAdd() {
             server.send(400, "text/plain", text);
             return;
         }
-        s.repeat = REPEAT_INTERVAL;
+        s.repeat = server.arg("merge") == "1" ? REPEAT_TIMELAPSE : REPEAT_INTERVAL;
         s.everyMinutes = every;
         s.left = times;
     }

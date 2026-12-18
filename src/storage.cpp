@@ -27,6 +27,13 @@ static const uint32_t MOMENT_CHUNK_VERSION = 2;
 // chunk has no byte left, and the header's size is fixed
 static const uint32_t CHUNK_NORMALIZED = 0x10000;
 static const uint32_t CHUNK_ULTRASONIC = 0x20000; // another: recorded in the ultrasound mode
+static const uint32_t CHUNK_TIMELAPSE = 0x40000;  // the merged recordings of a timelapse
+// The top 13 bits: the series of a recording that waits to be merged (Moment.series)
+static const int CHUNK_SERIES_SHIFT = 19;
+static uint32_t chunkFlags(const Moment &moment) {
+    return (moment.normalized ? CHUNK_NORMALIZED : 0) | (moment.ultrasonic ? CHUNK_ULTRASONIC : 0) | (moment.timelapse ? CHUNK_TIMELAPSE : 0) |
+           ((uint32_t)(moment.series & 0x1FFF) << CHUNK_SERIES_SHIFT);
+}
 
 static bool mounted = false;
 static bool cardLent = false; // handed out for raw access (the USB card reader), until the restart that ends it
@@ -123,7 +130,7 @@ void storageMomentFileName(const Moment &moment, char *buf, size_t len) {
         snprintf(base, sizeof(base), "MOMENT_%04d", moment.number);
     }
     tagSuffix(moment, suffix, sizeof(suffix));
-    snprintf(buf, len, "%s%s%s.wav", base, moment.ultrasonic ? "_ultrasonic" : "", suffix);
+    snprintf(buf, len, "%s%s%s.wav", base, moment.timelapse ? "_timelapse" : moment.ultrasonic ? "_ultrasonic" : "", suffix);
 }
 
 // The day's folder and a file name from the time and tag, made unique if taken
@@ -268,7 +275,7 @@ size_t storageWavHeader(const Moment &moment, uint8_t *buf) {
     memcpy(p, &bext, sizeof(bext));
     p += sizeof(bext);
 
-    MomentChunk extra = {MOMENT_CHUNK_VERSION | (moment.normalized ? CHUNK_NORMALIZED : 0) | (moment.ultrasonic ? CHUNK_ULTRASONIC : 0), moment.number, moment.recordedAt, moment.gain};
+    MomentChunk extra = {MOMENT_CHUNK_VERSION | chunkFlags(moment), moment.number, moment.recordedAt, moment.gain};
     memcpy(extra.waveform, moment.waveform, WAVEFORM_BINS);
     extra.tag = moment.tag;
     extra.startMs = moment.startMs;
@@ -555,6 +562,8 @@ static HeaderKind readMomentHeader(File &f, Moment &moment) {
             moment.number = extra.number;
             moment.normalized = (extra.version & CHUNK_NORMALIZED) != 0;
             moment.ultrasonic = (extra.version & CHUNK_ULTRASONIC) != 0;
+            moment.timelapse = (extra.version & CHUNK_TIMELAPSE) != 0;
+            moment.series = extra.version >> CHUNK_SERIES_SHIFT;
             moment.recordedAt = extra.recordedAt;
             moment.gain = extra.gain;
             memcpy(moment.waveform, extra.waveform, WAVEFORM_BINS);
@@ -997,6 +1006,165 @@ static void recoverNormalized(const char *folderPath) {
             Serial.printf("[storage] %s: a finished normalizing, put in place\n", first.c_str());
         }
     }
+}
+
+// --- Merging the recordings of a timelapse ---
+
+static const size_t MERGE_FADE = SAMPLE_RATE / 100; // samples: 10 ms out, 10 ms in
+
+bool storageMergeMoments(const Moment *pieces, int count, const char (*labels)[16], Moment &merged, void (*breathe)()) {
+    if (!mounted || normalizing.active || streamOpen || count < 2) return false;
+    uint64_t total = 0;
+    for (int i = 0; i < count; i++) {
+        if (pieces[i].samples || pieces[i].sampleRate != SAMPLE_RATE || pieces[i].length == 0) return false;
+        total += pieces[i].length;
+    }
+    if (total > (uint64_t)MAX_RECORDING_SECONDS * SAMPLE_RATE) {
+        Serial.printf("[merge] %d recordings make %llu s, more than one file holds\n", count, (unsigned long long)(total / SAMPLE_RATE));
+        return false;
+    }
+    const uint32_t labelBytes = 16, cueSize = 4 + count * 24, listSize = 4 + count * (8 + 4 + labelBytes);
+    uint64_t needed = WAV_HEADER_BYTES + total * sizeof(int16_t) + 16 + cueSize + listSize + 1024 * 1024;
+    updateSpace();
+    if (freeBytes < needed) {
+        Serial.printf("[merge] needs %llu MB free on the card, and there are %llu\n", (unsigned long long)(needed >> 20), (unsigned long long)(freeBytes >> 20));
+        return false;
+    }
+    merged.samples = nullptr;
+    merged.length = total;
+    merged.sampleRate = SAMPLE_RATE;
+    merged.dataOffset = WAV_HEADER_BYTES;
+    merged.gain = 1;
+    chooseFileName(merged);
+    char path[96], tempPath[104], full[136];
+    momentPath(path, sizeof(path), merged);
+    snprintf(tempPath, sizeof(tempPath), "%s.tmp", path); // no .wav: a start in the middle of this does not take it for a moment
+    if (SD_MMC.exists(tempPath)) SD_MMC.remove(tempPath);
+    snprintf(full, sizeof(full), "%s%s", MOUNT_POINT, tempPath);
+    int to = open(full, O_WRONLY | O_CREAT | O_TRUNC, 0666), from = -1;
+    // The card driver moves many sectors at once only between whole sectors
+    // of the file and memory that starts on a 4-byte boundary; anything else
+    // goes sector by sector, some ten times slower. So the new file is
+    // written in whole blocks from its very start (the header and the first
+    // samples together), and each recording is read so that the reads end on
+    // a sector boundary of its file, into a place that makes the whole
+    // sectors of the first read land on such a boundary of memory too.
+    uint8_t *readBlock = (uint8_t *)heap_caps_malloc(NORMALIZE_BLOCK + 4, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
+    uint8_t *writeBlock = (uint8_t *)heap_caps_malloc(NORMALIZE_BLOCK, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
+    uint8_t *header = (uint8_t *)malloc(WAV_HEADER_BYTES);
+    size_t held = 0; // bytes waiting in writeBlock
+    bool writeOk = true;
+    auto put = [&](const uint8_t *bytes, size_t n) {
+        while (n > 0 && writeOk) {
+            size_t part = min(n, NORMALIZE_BLOCK - held);
+            memcpy(writeBlock + held, bytes, part);
+            held += part;
+            bytes += part;
+            n -= part;
+            if (held == NORMALIZE_BLOCK) {
+                writeOk = write(to, writeBlock, held) == (ssize_t)held;
+                held = 0;
+            }
+        }
+        return writeOk;
+    };
+    // The loudest sample of each column of the list waveform, and of all
+    uint16_t binPeak[WAVEFORM_BINS] = {};
+    int peak = 1;
+    uint64_t at = 0; // samples written
+    bool ok = to >= 0 && readBlock && writeBlock && header && put(header, storageWavHeader(merged, header));
+    for (int i = 0; ok && i < count; i++) {
+        char piecePath[96];
+        momentPath(piecePath, sizeof(piecePath), pieces[i]);
+        snprintf(full, sizeof(full), "%s%s", MOUNT_POINT, piecePath);
+        from = open(full, O_RDONLY);
+        ok = from >= 0 && lseek(from, pieces[i].dataOffset, SEEK_SET) == (off_t)pieces[i].dataOffset;
+        const size_t length = pieces[i].length, fade = min(MERGE_FADE, length / 2);
+        // dataOffset is even, so the samples stay on a 2-byte boundary
+        int16_t *block = (int16_t *)(readBlock + (pieces[i].dataOffset & 3));
+        size_t firstRead = (NORMALIZE_BLOCK - pieces[i].dataOffset % 512) / sizeof(int16_t);
+        for (size_t done = 0; ok && done < length;) {
+            size_t n = min(done == 0 ? firstRead : NORMALIZE_BLOCK / sizeof(int16_t), length - done);
+            if (done > 0) block = (int16_t *)readBlock;
+            ok = read(from, block, n * sizeof(int16_t)) == (ssize_t)(n * sizeof(int16_t));
+            // The fades touch the first and the last few milliseconds of a recording only
+            if (ok && i > 0 && done < fade) {
+                for (size_t k = 0; k < n && done + k < fade; k++) block[k] = (int)block[k] * (int)(done + k) / (int)fade;
+            }
+            if (ok && i < count - 1 && done + n > length - fade) {
+                for (size_t k = done < length - fade ? length - fade - done : 0; k < n; k++) {
+                    block[k] = (int)block[k] * (int)(length - 1 - done - k) / (int)fade;
+                }
+            }
+            // The loudest sample, column by column: a stretch of the block for each column it reaches into
+            for (size_t k = 0; ok && k < n;) {
+                size_t bin = (size_t)((at + k) * WAVEFORM_BINS / total);
+                uint64_t binEnd = (total * (bin + 1) + WAVEFORM_BINS - 1) / WAVEFORM_BINS; // the first sample of the next column
+                size_t end = (size_t)min((uint64_t)n, binEnd - at);
+                if (end <= k) end = k + 1;
+                int loud = 0;
+                for (; k < end; k++) {
+                    int sample = block[k] < 0 ? -block[k] : block[k];
+                    if (sample > loud) loud = sample;
+                }
+                if (loud > peak) peak = loud;
+                if (bin < (size_t)WAVEFORM_BINS && loud > binPeak[bin]) binPeak[bin] = min(loud, 65535);
+            }
+            ok = ok && put((const uint8_t *)block, n * sizeof(int16_t));
+            done += n;
+            at += n;
+            if (breathe && (done / (NORMALIZE_BLOCK / sizeof(int16_t))) % 8 == 0) breathe();
+        }
+        if (from >= 0) close(from);
+        from = -1;
+    }
+    if (ok) {
+        // The markers: one at the start of each recording, with its time
+        uint8_t *tail = (uint8_t *)ps_malloc(16 + cueSize + listSize), *p = tail;
+        ok = tail != nullptr;
+        if (ok) {
+            p = putChunkHeader(p, "cue ", cueSize);
+            uint32_t n = count;
+            memcpy(p, &n, 4);
+            p += 4;
+            uint32_t position = 0;
+            for (int i = 0; i < count; i++) {
+                uint32_t cue[6] = {(uint32_t)i + 1, position, 0, 0, 0, position};
+                memcpy(&cue[2], "data", 4);
+                memcpy(p, cue, sizeof(cue));
+                p += sizeof(cue);
+                position += pieces[i].length;
+            }
+            p = putChunkHeader(p, "LIST", listSize);
+            memcpy(p, "adtl", 4);
+            p += 4;
+            for (int i = 0; i < count; i++) {
+                p = putChunkHeader(p, "labl", 4 + labelBytes);
+                uint32_t id = i + 1;
+                memcpy(p, &id, 4);
+                memset(p + 4, 0, labelBytes);
+                strlcpy((char *)p + 4, labels[i], labelBytes);
+                p += 4 + labelBytes;
+            }
+            ok = put(tail, p - tail) && (held == 0 || write(to, writeBlock, held) == (ssize_t)held);
+        }
+        // The header again, now with the gain and the waveform, and a RIFF size that takes the markers in
+        merged.gain = min(8.0f, 29000.0f / peak);
+        for (int b = 0; b < WAVEFORM_BINS; b++) merged.waveform[b] = (uint8_t)(255 * sqrtf((float)binPeak[b] / peak));
+        uint32_t riffSize = WAV_HEADER_BYTES - 8 + (uint32_t)(total * sizeof(int16_t)) + (uint32_t)(p - tail);
+        free(tail);
+        storageWavHeader(merged, header);
+        memcpy(header + 4, &riffSize, 4);
+        ok = ok && lseek(to, 0, SEEK_SET) == 0 && write(to, header, WAV_HEADER_BYTES) == (ssize_t)WAV_HEADER_BYTES && fsync(to) == 0;
+    }
+    if (to >= 0) ok = close(to) == 0 && ok;
+    free(readBlock);
+    free(writeBlock);
+    free(header);
+    ok = ok && SD_MMC.rename(tempPath, path);
+    if (!ok && SD_MMC.exists(tempPath)) SD_MMC.remove(tempPath);
+    updateSpace();
+    return ok;
 }
 
 File storageOpenMoment(const Moment &moment) {

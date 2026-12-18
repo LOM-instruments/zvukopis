@@ -72,6 +72,16 @@ bool storageNormalizeFinish(Moment &moment, int &peak);
 void storageNormalizeAbort(); // lets go of both files and removes the unfinished one
 float storageNormalizeProgress(); // 0..1 of the one in hand
 
+// Joins the files of `pieces` (oldest first, all on the card and at the
+// recording rate) into one new file for `merged`, whose number and times the
+// caller has set: the sound of each in turn, faded out and in over a few
+// milliseconds at the joins, then a "cue " chunk with a marker at each join
+// and a list of labels for them (`labels`, 15 characters each at most). Fills
+// in the file name, length, playback gain and list waveform. The pieces are
+// left as they are. `breathe` is called between blocks. False when it could
+// not be done; no file is left then.
+bool storageMergeMoments(const Moment *pieces, int count, const char (*labels)[16], Moment &merged, void (*breathe)());
+
 // The WAV header a moment's file starts with (WAV_HEADER_BYTES); for sending
 // moments held in memory as files
 size_t storageWavHeader(const Moment &moment, uint8_t *buf);

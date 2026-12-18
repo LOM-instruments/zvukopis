@@ -90,6 +90,7 @@ enum CommandType : uint8_t {
     CMD_NORMALIZE,
     CMD_DETECTOR, // arg 1: start, 0: stop
     CMD_DETECTOR_RECORD, // the same, for the recording of what it plays
+    CMD_MERGE,  // arg: the series of a timelapse whose recordings are to be merged
     CMD_RESUME, // awake again: nothing to do but to look at what was put off for the sleep
 };
 
@@ -328,6 +329,8 @@ static bool freshStart = false;  // a recording was set up since the audio task 
 // buffers and, with a card, the file and the task that writes it. Making the
 // file takes the card tens of milliseconds, longer for the first of a day;
 // done between two chunks of the recording, that much sound went missing.
+static uint16_t recordSeries = 0; // the recording asked for is one of a timelapse (audio.h)
+
 static bool prepareRecording(uint32_t seconds) {
     fileRefused = false;
     recordLimit = (size_t)min((uint64_t)seconds * SAMPLE_RATE, (uint64_t)recordableSamples());
@@ -364,6 +367,7 @@ static bool prepareRecording(uint32_t seconds) {
     streamMoment.micGainDb = gainNow;
     streamMoment.micGainAuto = recordingAutoGain();
     streamMoment.ultrasonic = detectorRecording;
+    streamMoment.series = detectorRecording ? 0 : recordSeries;
     if (clockValid()) {
         timeval tv;
         gettimeofday(&tv, nullptr);
@@ -1153,6 +1157,93 @@ static void normalizeWork() {
     xSemaphoreGive(momentLock);
 }
 
+// --- Merging a timelapse (audio.h) ---
+
+static volatile int mergesWaiting = 0; // asked for and not done yet
+
+// The recordings of one series into one moment, "Timelapse N", and then away
+// with them. It is done in one go, as a saving that takes long: nothing else
+// is carried out meanwhile. Whatever goes wrong, the recordings stay.
+static void mergeSeries(uint16_t series) {
+    struct Done {
+        ~Done() { mergesWaiting = mergesWaiting - 1; }
+    } done;
+    if (state == AUDIO_PLAYING) stopPlayback();
+    if (state != AUDIO_IDLE || !storageAvailable()) {
+        Serial.printf("[merge] series %u is not merged now: its recordings stay as they are\n", series);
+        return;
+    }
+    // The list has the newest first: from its end, the oldest first
+    int count = 0;
+    for (int i = 0; i < momentTotal; i++) count += moments[i].series == series && !moments[i].samples && !moments[i].timelapse;
+    if (count < 2) {
+        Serial.printf("[merge] series %u has %d recording%s: nothing to merge\n", series, count, count == 1 ? "" : "s");
+        return;
+    }
+    Moment *pieces = (Moment *)ps_malloc(count * sizeof(Moment));
+    char (*labels)[16] = (char (*)[16])ps_calloc(count, 16);
+    if (!pieces || !labels) {
+        free(pieces);
+        free(labels);
+        return;
+    }
+    int n = 0;
+    for (int i = momentTotal - 1; i >= 0 && n < count; i--) {
+        if (moments[i].series == series && !moments[i].samples && !moments[i].timelapse) pieces[n++] = moments[i];
+    }
+    qsort(pieces, n, sizeof(Moment), [](const void *a, const void *b) {
+        const Moment *x = (const Moment *)a, *y = (const Moment *)b;
+        if (x->recordedAt != y->recordedAt) return x->recordedAt < y->recordedAt ? -1 : 1;
+        return x->number - y->number;
+    });
+    // Each marker says when its recording began: the time, and the day too when they are not all of one day
+    auto day = [](time_t t) {
+        tm local;
+        localtime_r(&t, &local);
+        return local.tm_year * 400 + local.tm_yday;
+    };
+    bool oneDay = day(pieces[0].recordedAt) == day(pieces[n - 1].recordedAt);
+    for (int i = 0; i < n; i++) {
+        if (!pieces[i].recordedAt) {
+            snprintf(labels[i], 16, "%d", i + 1);
+            continue;
+        }
+        tm local;
+        localtime_r(&pieces[i].recordedAt, &local);
+        strftime(labels[i], 16, oneDay ? "%H:%M" : "%d %b %H:%M", &local);
+    }
+    state = AUDIO_SAVING;
+    uint32_t start = millis();
+    Moment merged = {};
+    merged.number = nextMomentNumber;
+    merged.recordedAt = pieces[0].recordedAt;
+    merged.startMs = pieces[0].startMs;
+    merged.micGainDb = pieces[0].micGainDb;
+    merged.micGainAuto = pieces[0].micGainAuto;
+    merged.timelapse = 1;
+    bool ok = storageMergeMoments(pieces, n, labels, merged, [] { vTaskDelay(1); });
+    if (ok) {
+        nextMomentNumber = merged.number + 1;
+        xSemaphoreTake(momentLock, portMAX_DELAY);
+        if (momentTotal < MAX_MOMENTS) {
+            memmove(&moments[1], &moments[0], momentTotal * sizeof(Moment));
+            moments[0] = merged;
+            momentTotal++;
+        }
+        listVersion++;
+        xSemaphoreGive(momentLock);
+        Serial.printf("[merge] %d recordings of series %u into Timelapse %d, %s/%s: %.1f s, in %lu ms\n", n, series, merged.number, merged.folder,
+                      merged.fileName, (float)merged.length / SAMPLE_RATE, millis() - start);
+        state = AUDIO_IDLE; // deleteMoment below is the same as for any other moment
+        for (int i = 0; i < n; i++) deleteMoment(indexOfNumber(pieces[i].number));
+    } else {
+        Serial.printf("[merge] series %u could not be merged: its %d recordings stay as they are\n", series, n);
+    }
+    state = AUDIO_IDLE;
+    free(pieces);
+    free(labels);
+}
+
 static void handleCommand(const Command &cmd) {
     // What the request does to a normalizing in hand. A recording or a
     // playback only makes it wait. Anything that renames, removes or lets go
@@ -1160,6 +1251,7 @@ static void handleCommand(const Command &cmd) {
     // is being emptied or handed over.
     switch (cmd.type) {
     case CMD_DELETE:
+    case CMD_MERGE:
     case CMD_TAG:
     case CMD_TAGS_ABOVE:
     case CMD_RECHECK_CARD:
@@ -1190,10 +1282,14 @@ static void handleCommand(const Command &cmd) {
     case CMD_NORMALIZE:
         normalizeAdd(cmd.arg);
         break;
+    case CMD_MERGE:
+        mergeSeries((uint16_t)cmd.arg);
+        break;
     case CMD_RECORD_START:
         if (state == AUDIO_PLAYING) stopPlayback();
         if (state == AUDIO_IDLE) {
             uint32_t seconds = cmd.arg > 0 ? cmd.arg : MAX_RECORDING_SECONDS;
+            recordSeries = (uint16_t)cmd.arg2;
             setNotice(AUDIO_NOTICE_NONE);
             // With the codec off, time has passed: enough for the card to have been
             // taken out or put in. It is asked once, here or below.
@@ -1704,7 +1800,14 @@ static bool numberAt(int index, int &number) {
     return found;
 }
 
-void audioStartRecording(uint32_t seconds) { sendCommand(CMD_RECORD_START, seconds); }
+void audioStartRecording(uint32_t seconds, uint16_t series) { sendCommand(CMD_RECORD_START, seconds, series); }
+void audioMergeSeries(uint16_t series) {
+    if (!series || !ready) return;
+    mergesWaiting = mergesWaiting + 1;
+    Command cmd = {CMD_MERGE, series, 0};
+    if (xQueueSend(commandQueue, &cmd, 0) != pdTRUE) mergesWaiting = mergesWaiting - 1; // not taken: nobody waits for it
+}
+bool audioMerging() { return mergesWaiting > 0; }
 void audioStopRecording() { sendCommand(CMD_RECORD_STOP); }
 void audioCancelRecording() { sendCommand(CMD_RECORD_CANCEL); }
 void audioPlay(int index) {
@@ -1905,7 +2008,7 @@ bool audioUsingSdCard() { return storageAvailable(); }
 int momentCount() { return momentTotal; }
 
 void momentName(const Moment &moment, char *buf, size_t len) {
-    snprintf(buf, len, moment.ultrasonic ? "Ultrasonic moment %d" : "Moment %d", moment.number);
+    snprintf(buf, len, moment.timelapse ? "Timelapse %d" : moment.ultrasonic ? "Ultrasonic moment %d" : "Moment %d", moment.number);
 }
 
 bool momentGet(int index, Moment &out) {

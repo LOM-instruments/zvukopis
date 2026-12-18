@@ -363,11 +363,11 @@ static int momentIndexByNumber(int number) {
 
 // --- Setting up a scheduled recording (SCREEN_SCHEDULE_EDIT) ---
 
-enum EditRow { EDIT_DAY, EDIT_TIME, EDIT_LENGTH, EDIT_REPEAT, EDIT_FOR, EDIT_SAVE, EDIT_ROWS };
-// The For row is there only for recordings at intervals: without it, Save
-// stands in its place. `selected` counts the rows that are shown.
-static int editRowCount(int repeat) { return repeat == REPEAT_INTERVAL ? EDIT_ROWS : EDIT_ROWS - 1; }
-static int editRowAt(int place, int repeat) { return place >= EDIT_FOR && repeat != REPEAT_INTERVAL ? place + 1 : place; }
+enum EditRow { EDIT_DAY, EDIT_TIME, EDIT_LENGTH, EDIT_REPEAT, EDIT_FOR, EDIT_MERGE, EDIT_SAVE, EDIT_ROWS };
+// The For and Merge rows are there only for recordings at intervals: without
+// them, Save stands in their place. `selected` counts the rows that are shown.
+static int editRowCount(int repeat) { return repeat == REPEAT_INTERVAL ? EDIT_ROWS : EDIT_ROWS - 2; }
+static int editRowAt(int place, int repeat) { return place >= EDIT_FOR && repeat != REPEAT_INTERVAL ? place + 2 : place; }
 // What Repeat steps through: once, every day, and the intervals (minutes)
 struct EditRepeat {
     uint8_t repeat, every;
@@ -404,6 +404,7 @@ static volatile int editSeconds = 60; // how long to record
 static volatile int editRepeat = REPEAT_ONCE; // ScheduleRepeat
 static volatile int editEvery = 15;  // at intervals: minutes from one start to the next
 static volatile int editSpan = 1440; // ... and for how long, in minutes
+static volatile bool editMerge = false; // ... and whether they are merged into one moment after the last (a timelapse)
 static volatile int editPart = PART_NONE;
 static int64_t editOriginal = 0; // start of the entry being changed; 0 for a new one
 static uint32_t editOriginalSeconds = 0; // ... and the rest of it as it was opened
@@ -450,10 +451,10 @@ static int editOriginalIndex() {
     for (int i = 0; scheduleGet(i, s); i++) {
         if (s.start == editOriginal && s.seconds == editOriginalSeconds && s.repeat == editOriginalRepeat) return i;
     }
-    if (editOriginalRepeat == REPEAT_INTERVAL) {
+    if (editOriginalRepeat == REPEAT_INTERVAL || editOriginalRepeat == REPEAT_TIMELAPSE) {
         int64_t step = (int64_t)editOriginalEvery * 60;
         for (int i = 0; step > 0 && scheduleGet(i, s); i++) {
-            if (s.repeat == REPEAT_INTERVAL && s.everyMinutes == editOriginalEvery && s.seconds == editOriginalSeconds && s.start > editOriginal &&
+            if (scheduleAtIntervals(s) && s.everyMinutes == editOriginalEvery && s.seconds == editOriginalSeconds && s.start > editOriginal &&
                 (s.start - editOriginal) % step == 0) return i;
         }
         return -1;
@@ -559,7 +560,7 @@ struct ViewState {
     int spectrumFailed; // the analysis asked for ended without a picture: SPECTRUM_FAILED_MEMORY or _UNREADABLE
     int batteryEmpty;   // the battery-empty page, in place of everything else
     // The schedule editor's values and what is being adjusted; 0 on other screens
-    int editDay, editTime, editSeconds, editRepeat, editEvery, editSpan, editPart;
+    int editDay, editTime, editSeconds, editRepeat, editEvery, editSpan, editMerge, editPart;
     int nextScheduleEvery, nextScheduleUntil; // recordings at intervals: minutes between them, and the last one's start (in minutes)
     int editChanging; // it changes an entry, where 0 is a new one
     int detectorMode, detectorKHz, detectorSlower; // 0 on other screens
@@ -667,7 +668,7 @@ static ViewState currentView() {
     Schedule next;
     int nextIndex;
     v.nextScheduleMinute = clockValid() && scheduleNext(time(nullptr), next, nextIndex) ? (int)(next.start / 60) : -1;
-    bool atIntervals = v.nextScheduleMinute >= 0 && next.repeat == REPEAT_INTERVAL;
+    bool atIntervals = v.nextScheduleMinute >= 0 && scheduleAtIntervals(next);
     v.nextScheduleEvery = atIntervals ? next.everyMinutes : 0;
     v.nextScheduleUntil = atIntervals ? (int)(scheduleLastStart(next) / 60) : 0;
     v.scheduleCount = scheduleCount();
@@ -693,6 +694,7 @@ static ViewState currentView() {
         v.editRepeat = editRepeat;
         v.editEvery = editEvery;
         v.editSpan = editSpan;
+        v.editMerge = editMerge;
         v.editPart = editPart;
         v.editChanging = editOriginal != 0;
     }
@@ -1290,7 +1292,7 @@ static void drawNextScheduledRow(int y, uint16_t fg, const ViewState &v) {
     formatLocal(when, sizeof(when), "%a %e %b, %H:%M", (time_t)next.start);
     formatTime(length, sizeof(length), next.seconds);
     char every[20] = "every day";
-    if (next.repeat == REPEAT_INTERVAL) formatEvery(every, sizeof(every), next.everyMinutes, false);
+    if (scheduleAtIntervals(next)) formatEvery(every, sizeof(every), next.everyMinutes, false);
     snprintf(buf, sizeof(buf), "%s  -  %s%s%s", when, length, next.repeat != REPEAT_ONCE ? "  -  " : "", next.repeat != REPEAT_ONCE ? every : "");
     drawText(MARGIN + 44, y + 70, &Text17, buf, fg);
     if (v.scheduleCount > 1) {
@@ -1847,14 +1849,17 @@ static void drawScheduleScreen(const ViewState &v) {
         }
 
         char when[32], length[12], detail[64];
-        if (s.repeat == REPEAT_INTERVAL) formatEvery(when, sizeof(when), s.everyMinutes, true);
+        if (scheduleAtIntervals(s)) {
+            formatEvery(when, sizeof(when), s.everyMinutes, true);
+            if (s.repeat == REPEAT_TIMELAPSE) strlcat(when, ", merged", sizeof(when));
+        }
         else formatLocal(when, sizeof(when), s.repeat == REPEAT_DAILY ? "Every day, %H:%M:%S" : "%a %e %b, %H:%M:%S", (time_t)s.start);
         formatTime(length, sizeof(length), s.seconds);
         drawText(MARGIN, y + 33, &Bold22, when, fg);
         drawTextRight(SW - MARGIN, y + 33, &Mono22, length, fg);
         char in[24];
         formatIn(in, sizeof(in), v.clockMinute >= 0 ? s.start - (int64_t)v.clockMinute * 60 : 0);
-        if (s.repeat == REPEAT_INTERVAL) {
+        if (scheduleAtIntervals(s)) {
             // When the next one is, how many are still to come, and when the last one is
             char next[12], last[24];
             formatLocal(next, sizeof(next), "%H:%M", (time_t)s.start);
@@ -1902,7 +1907,7 @@ static void drawEditValue(int x, int baseline, int width, int pad, const char *t
 // change it.
 static void drawScheduleEdit(const ViewState &v) {
     drawSubHeader(v, "Schedule", v.editChanging ? "Change recording" : "New recording");
-    static const char *const titles[EDIT_ROWS] = {"Day", "Time", "Length", "Repeat", "For", "Save"};
+    static const char *const titles[EDIT_ROWS] = {"Day", "Time", "Length", "Repeat", "For", "Merge", "Save"};
     const int rowH = 80, right = SW - MARGIN;
     int64_t now = (int64_t)v.clockMinute * 60, start;
     EditCheck check = editCheck(v.editDay, v.editTime, v.editRepeat, v.editEvery, v.editSpan, v.editSeconds, now, start);
@@ -1961,6 +1966,9 @@ static void drawScheduleEdit(const ViewState &v) {
             if (v.editSpan >= 2880 && v.editSpan % 1440 == 0) snprintf(value, sizeof(value), "%d days", v.editSpan / 1440);
             else formatLength(value, sizeof(value), v.editSpan * 60);
             break;
+        case EDIT_MERGE: // a timelapse: one moment out of all of them
+            snprintf(value, sizeof(value), v.editMerge ? "After the last recording" : "Off");
+            break;
         default: // Save: when it will record, or why it can't be saved
             if (check == EDIT_PASSED) {
                 snprintf(value, sizeof(value), "That time has passed");
@@ -1995,10 +2003,10 @@ static void drawUnscheduleDialog(const ViewState &v) {
     for (int i = 0; scheduleGet(i, s); i++) {
         if (s.start != unscheduleStart) continue;
         char when[24], length[12];
-        if (s.repeat == REPEAT_INTERVAL) formatEvery(when, sizeof(when), s.everyMinutes, false);
+        if (scheduleAtIntervals(s)) formatEvery(when, sizeof(when), s.everyMinutes, false);
         else formatLocal(when, sizeof(when), s.repeat == REPEAT_DAILY ? "every day %H:%M" : "%e %b %H:%M", (time_t)s.start);
         formatTime(length, sizeof(length), s.seconds);
-        if (s.repeat == REPEAT_INTERVAL) snprintf(detail, sizeof(detail), "%s  -  %s  -  %d left", when, length, s.left);
+        if (scheduleAtIntervals(s)) snprintf(detail, sizeof(detail), "%s  -  %s  -  %d left", when, length, s.left);
         else snprintf(detail, sizeof(detail), "%s  -  %s", when, length);
     }
     drawConfirm(v, [] { iconClock(SW / 2, CONFIRM_Y + 52, 30, INK); }, "Remove scheduled recording?", detail, "Remove");
@@ -3345,7 +3353,7 @@ static void drawFooter(const ViewState &v) {
         }
     } else if (v.screen == SCREEN_SCHEDULE_EDIT) {
         if (v.editPart != PART_NONE) {
-            rocker[nr++] = {HINT_UPDOWN, v.selected == EDIT_REPEAT ? "Change" : "Change, hold to go faster"};
+            rocker[nr++] = {HINT_UPDOWN, v.selected == EDIT_REPEAT || editRowAt(v.selected, v.editRepeat) == EDIT_MERGE ? "Change" : "Change, hold to go faster"};
             rocker[nr++] = {HINT_CLICK, v.editPart == PART_HOURS ? "Minutes" : "Done"};
         } else {
             int64_t start;
@@ -4032,10 +4040,11 @@ static void openScheduleEdit(int index) {
         editOriginalRepeat = s.repeat;
         editOriginalEvery = s.everyMinutes;
         editSeconds = s.seconds;
-        editRepeat = s.repeat;
+        editRepeat = scheduleAtIntervals(s) ? REPEAT_INTERVAL : s.repeat;
+        editMerge = s.repeat == REPEAT_TIMELAPSE;
         // What is left of recordings at intervals: saved unchanged, they end when they were set to
-        editEvery = s.repeat == REPEAT_INTERVAL ? s.everyMinutes : 15;
-        editSpan = s.repeat == REPEAT_INTERVAL ? s.left * s.everyMinutes : 1440;
+        editEvery = scheduleAtIntervals(s) ? s.everyMinutes : 15;
+        editSpan = scheduleAtIntervals(s) ? s.left * s.everyMinutes : 1440;
     } else {
         // A new one: the next five-minute mark and five minutes more, so the
         // time lies ahead and there is a moment to save it in; today, or
@@ -4051,6 +4060,7 @@ static void openScheduleEdit(int index) {
         editRepeat = REPEAT_ONCE;
         editEvery = 15;
         editSpan = 1440;
+        editMerge = false;
     }
     editDay = (local.tm_year + 1900) * 10000 + (local.tm_mon + 1) * 100 + local.tm_mday;
     editTime = local.tm_hour * 60 + local.tm_min;
@@ -4073,7 +4083,7 @@ static void saveScheduleEdit() {
     Schedule fresh = {}, old, s;
     if (!clockValid() || editCheck(editDay, editTime, editRepeat, editEvery, editSpan, editSeconds, time(nullptr), fresh.start) != EDIT_OK) return;
     fresh.seconds = editSeconds;
-    fresh.repeat = editRepeat;
+    fresh.repeat = editRepeat == REPEAT_INTERVAL && editMerge ? REPEAT_TIMELAPSE : editRepeat;
     if (editRepeat == REPEAT_INTERVAL) {
         fresh.everyMinutes = editEvery;
         fresh.left = editTimes(editEvery, editSpan);
@@ -4155,6 +4165,10 @@ static bool editStep(int direction, bool running) {
             }
             return false;
         }
+        if (editRowAt(selected, editRepeat) == EDIT_MERGE) {
+            editMerge = !editMerge;
+            return true;
+        }
         { // Repeat: once, every day, or one of the intervals; round and round
             int at = 0;
             for (int i = 0; i < EDIT_REPEAT_COUNT; i++) {
@@ -4181,7 +4195,7 @@ static void handleScheduleEdit(ButtonEvent event) {
             int direction = event == BTN_UP ? 1 : -1;
             // With a way to go and the key held, the value runs from here
             // (two choices do not: they would only flicker)
-            if (editStep(direction, false) && selected != EDIT_REPEAT) {
+            if (editStep(direction, false) && selected != EDIT_REPEAT && editRowAt(selected, editRepeat) != EDIT_MERGE) {
                 editHeld = direction;
                 editHeldSince = millis();
                 editRanAt = editHeldSince + EDIT_RUN_AFTER_MS - EDIT_RUN_EVERY_MS;

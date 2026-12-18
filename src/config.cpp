@@ -62,7 +62,7 @@ void configInit() {
     for (int i = 0; i < scheduleTotal; i++) {
         // Nothing this version cannot run: such an entry records once
         Schedule &s = schedules[i];
-        if (s.repeat > REPEAT_INTERVAL || (s.repeat == REPEAT_INTERVAL && (s.everyMinutes < 1 || s.left < 1))) s.repeat = REPEAT_ONCE;
+        if (s.repeat > REPEAT_TIMELAPSE || (scheduleAtIntervals(s) && (s.everyMinutes < 1 || s.left < 1))) s.repeat = REPEAT_ONCE;
     }
     prefs.end();
     for (int i = 0; i < categoryTotal; i++) {
@@ -113,8 +113,8 @@ bool scheduleGet(int index, Schedule &out) {
 bool scheduleAdd(const Schedule &schedule) {
     if (schedule.start < CLOCK_EARLIEST || schedule.start > CLOCK_LATEST) return false;
     if (schedule.seconds < 1 || schedule.seconds > MAX_SCHEDULE_SECONDS) return false;
-    if (schedule.repeat > REPEAT_INTERVAL) return false;
-    bool interval = schedule.repeat == REPEAT_INTERVAL;
+    if (schedule.repeat > REPEAT_TIMELAPSE) return false;
+    bool interval = scheduleAtIntervals(schedule);
     // An interval entry needs a pause after each recording, in which it is saved
     if (interval && (schedule.everyMinutes < 1 || schedule.left < 1 || schedule.left > SCHEDULE_MAX_LEFT ||
                      schedule.seconds >= (uint32_t)schedule.everyMinutes * 60)) return false;
@@ -191,14 +191,16 @@ static int64_t nextDay(Schedule &s) {
     return next;
 }
 
-void scheduleDone(int64_t start, time_t now) {
+uint16_t scheduleDone(int64_t start, time_t now) {
+    uint16_t ended = 0;
     xSemaphoreTake(lock, portMAX_DELAY);
     int index = 0;
     while (index < scheduleTotal && schedules[index].start != start) index++;
     if (index < scheduleTotal) {
         Schedule &s = schedules[index];
         bool again = s.repeat == REPEAT_DAILY;
-        if (s.repeat == REPEAT_INTERVAL) {
+        uint16_t series = scheduleSeries(s);
+        if (scheduleAtIntervals(s)) {
             // On to the next start that is not over yet. The ones passed on the
             // way (the board was off, or a recording made by hand ran across
             // them) are counted as made: the series ends when it was set to.
@@ -229,6 +231,7 @@ void scheduleDone(int64_t start, time_t now) {
         if (again) {
             sortSchedules();
         } else {
+            ended = series;
             memmove(&schedules[index], &schedules[index + 1], (scheduleTotal - index - 1) * sizeof(Schedule));
             scheduleTotal--;
         }
@@ -236,4 +239,5 @@ void scheduleDone(int64_t start, time_t now) {
         version++;
     }
     xSemaphoreGive(lock);
+    return ended;
 }
