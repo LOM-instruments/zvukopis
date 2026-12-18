@@ -59,6 +59,11 @@ void configInit() {
     if (len >= sizeof(Schedule) && len % sizeof(Schedule) == 0 && len <= sizeof(schedules)) {
         scheduleTotal = prefs.getBytes("schedules", schedules, len) / sizeof(Schedule);
     }
+    for (int i = 0; i < scheduleTotal; i++) {
+        // Nothing this version cannot run: such an entry records once
+        Schedule &s = schedules[i];
+        if (s.repeat > REPEAT_INTERVAL || (s.repeat == REPEAT_INTERVAL && (s.everyMinutes < 1 || s.left < 1))) s.repeat = REPEAT_ONCE;
+    }
     prefs.end();
     for (int i = 0; i < categoryTotal; i++) {
         Category &c = categories[i];
@@ -108,11 +113,20 @@ bool scheduleGet(int index, Schedule &out) {
 bool scheduleAdd(const Schedule &schedule) {
     if (schedule.start < CLOCK_EARLIEST || schedule.start > CLOCK_LATEST) return false;
     if (schedule.seconds < 1 || schedule.seconds > MAX_SCHEDULE_SECONDS) return false;
+    if (schedule.repeat > REPEAT_INTERVAL) return false;
+    bool interval = schedule.repeat == REPEAT_INTERVAL;
+    // An interval entry needs a pause after each recording, in which it is saved
+    if (interval && (schedule.everyMinutes < 1 || schedule.left < 1 || schedule.left > SCHEDULE_MAX_LEFT ||
+                     schedule.seconds >= (uint32_t)schedule.everyMinutes * 60)) return false;
     xSemaphoreTake(lock, portMAX_DELAY);
     bool ok = scheduleTotal < MAX_SCHEDULES;
     if (ok) {
-        schedules[scheduleTotal] = schedule;
-        schedules[scheduleTotal++].movedMinutes = 0; // whatever the caller left in it
+        Schedule &fresh = schedules[scheduleTotal++];
+        fresh = schedule;
+        if (!interval) { // whatever the caller left in these
+            fresh.everyMinutes = 0;
+            fresh.movedMinutes = 0;
+        }
         sortSchedules();
         saveSchedules();
         version++;
@@ -183,8 +197,18 @@ void scheduleDone(int64_t start, time_t now) {
     while (index < scheduleTotal && schedules[index].start != start) index++;
     if (index < scheduleTotal) {
         Schedule &s = schedules[index];
-        bool again = s.daily;
-        if (again) {
+        bool again = s.repeat == REPEAT_DAILY;
+        if (s.repeat == REPEAT_INTERVAL) {
+            // On to the next start that is not over yet. The ones passed on the
+            // way (the board was off, or a recording made by hand ran across
+            // them) are counted as made: the series ends when it was set to.
+            int64_t step = (int64_t)s.everyMinutes * 60;
+            do {
+                s.left--;
+                s.start += step;
+            } while (step > 0 && s.left > 0 && s.start + s.seconds <= now);
+            again = step > 0 && s.left > 0 && s.start <= CLOCK_LATEST;
+        } else if (again) {
             // At least one day on: an entry that has run is over for today, also
             // when its recording was stopped early. Left where it was, it would
             // start again at once for the rest of its time.

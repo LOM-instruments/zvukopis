@@ -13,6 +13,7 @@
 #include "motion.h"
 #include "board_power.h"
 #include "cardreader.h"
+#include "charge_estimate.h"
 #include "icons.h"
 #include "usbmic.h"
 #include "clock.h"
@@ -113,10 +114,10 @@ static const int ROW_DETECTOR = -3; // main list: ultrasound
 
 // Every row there is, in one order; which of them a screen shows, and in what
 // order, is in the two lists below. `selected` is a place in the list shown.
-enum SettingsRow { SET_GAIN, SET_NORMALIZE, SET_VARISPEED, SET_TILT, SET_ULTRASOUND, SET_SCHEDULE, SET_WEB, SET_HOTSPOT, SET_SYNC, SET_GUIDE, SET_CARD_READER, SET_USB_MIC, SET_FORMAT, SET_UPDATE, SET_RESET, SET_ADVANCED, SET_ROWS };
+enum SettingsRow { SET_GAIN, SET_NORMALIZE, SET_VARISPEED, SET_TILT, SET_ULTRASOUND, SET_SCHEDULE, SET_WEB, SET_HOTSPOT, SET_SYNC, SET_GUIDE, SET_CARD_READER, SET_USB_MIC, SET_FORMAT, SET_UPDATE, SET_RESET, SET_ADVANCED, SET_SLEEP_SCREEN, SET_ROWS };
 static const SettingsRow MAIN_ROWS[] = {SET_GAIN, SET_SCHEDULE, SET_WEB, SET_HOTSPOT, SET_SYNC, SET_GUIDE, SET_ADVANCED, SET_CARD_READER, SET_USB_MIC, SET_FORMAT, SET_UPDATE, SET_RESET};
 // Advanced settings: what most people never need to change
-static const SettingsRow ADVANCED_ROWS[] = {SET_VARISPEED, SET_TILT, SET_ULTRASOUND, SET_NORMALIZE};
+static const SettingsRow ADVANCED_ROWS[] = {SET_VARISPEED, SET_TILT, SET_ULTRASOUND, SET_NORMALIZE, SET_SLEEP_SCREEN};
 static volatile bool settingsAdvanced = false; // the Settings screen shows the advanced rows
 static int settingsCount(bool advanced) { return advanced ? sizeof(ADVANCED_ROWS) / sizeof(ADVANCED_ROWS[0]) : sizeof(MAIN_ROWS) / sizeof(MAIN_ROWS[0]); }
 static SettingsRow settingsRowAt(bool advanced, int place) {
@@ -181,6 +182,7 @@ static const int SCALE_COUNT = 3;
 static_assert(SCALE_ZOOMS[SCALE_COUNT - 1] == SPECTRUM_LEVELS_ZOOM, "the ink levels are taken from what the narrowest scale shows");
 static volatile int spectrumScale = 0; // index into SCALE_ZOOMS
 static volatile bool showGuide = true; // the hints under the line at the bottom; NVS "guide"
+static volatile bool sleepBare = false; // the sleep screen without its two top lines: the quote, and the cable when it is in; NVS "bare"
 // The sleep screen introduces the device, in place of a quote, until it has
 // been woken once: for someone who is handed one asleep. NVS "woken"; Reset
 // in Settings clears it with the rest, and the introduction is back.
@@ -248,6 +250,11 @@ static volatile int quoteIndex = 0; // counts the choices, so that the view chan
 // with that number (napAck) from a pass that began after the request and found
 // nothing to draw
 static volatile uint32_t napAsk = 0, napAck = 0;
+// The same for the sleep screen when the cable goes in or out
+static volatile uint32_t chargeAsk = 0, chargeAck = 0;
+static volatile bool statusStale = false; // read the battery and the cable now, not at the next turn
+static volatile int testBatteryDrop = 0;  // ... and points taken off the battery's figure
+static volatile int testCharge = -1;      // a test build's stand-in for the charge state
 static volatile bool fullRefreshDue = false; // the display task owes the panel a full refresh, once the buttons rest
 // A full refresh is on the panel now, for two to five seconds in which the
 // screen can show nothing new: a recording started by a press in that time
@@ -356,7 +363,22 @@ static int momentIndexByNumber(int number) {
 
 // --- Setting up a scheduled recording (SCREEN_SCHEDULE_EDIT) ---
 
-enum EditRow { EDIT_DAY, EDIT_TIME, EDIT_LENGTH, EDIT_REPEAT, EDIT_SAVE, EDIT_ROWS };
+enum EditRow { EDIT_DAY, EDIT_TIME, EDIT_LENGTH, EDIT_REPEAT, EDIT_FOR, EDIT_SAVE, EDIT_ROWS };
+// The For row is there only for recordings at intervals: without it, Save
+// stands in its place. `selected` counts the rows that are shown.
+static int editRowCount(int repeat) { return repeat == REPEAT_INTERVAL ? EDIT_ROWS : EDIT_ROWS - 1; }
+static int editRowAt(int place, int repeat) { return place >= EDIT_FOR && repeat != REPEAT_INTERVAL ? place + 1 : place; }
+// What Repeat steps through: once, every day, and the intervals (minutes)
+struct EditRepeat {
+    uint8_t repeat, every;
+    const char *name;
+};
+static const EditRepeat EDIT_REPEATS[] = {{REPEAT_ONCE, 0, "Once"}, {REPEAT_DAILY, 0, "Every day"}, {REPEAT_INTERVAL, 15, "Every 15 min"},
+                                          {REPEAT_INTERVAL, 30, "Every 30 min"}, {REPEAT_INTERVAL, 60, "Every hour"}, {REPEAT_INTERVAL, 120, "Every 2 hours"}};
+static const int EDIT_REPEAT_COUNT = sizeof(EDIT_REPEATS) / sizeof(EDIT_REPEATS[0]);
+// For how long recordings at intervals go on, in minutes: an hour to a week
+static const int EDIT_SPANS[] = {60, 180, 360, 720, 1440, 2880, 4320, 10080};
+static const int EDIT_SPAN_COUNT = sizeof(EDIT_SPANS) / sizeof(EDIT_SPANS[0]);
 // What up and down do there: move between the rows, or change the value of
 // the row that was pressed in on. The time is changed in two steps, the hours
 // and then the minutes.
@@ -379,11 +401,13 @@ static const uint32_t EDIT_RUN_MAX_MS = 10000;
 static volatile int editDay = 0;      // yyyymmdd, local time
 static volatile int editTime = 0;     // minutes into that day; the seconds are always 00 here
 static volatile int editSeconds = 60; // how long to record
-static volatile bool editDaily = false;
+static volatile int editRepeat = REPEAT_ONCE; // ScheduleRepeat
+static volatile int editEvery = 15;  // at intervals: minutes from one start to the next
+static volatile int editSpan = 1440; // ... and for how long, in minutes
 static volatile int editPart = PART_NONE;
 static int64_t editOriginal = 0; // start of the entry being changed; 0 for a new one
 static uint32_t editOriginalSeconds = 0; // ... and the rest of it as it was opened
-static bool editOriginalDaily = false;
+static int editOriginalRepeat = REPEAT_ONCE, editOriginalEvery = 0;
 static int editFromRow = 0;      // the schedule screen's row the editor was opened from
 static int editHeld = 0;         // +1 or -1 while up or down is held on a value
 static uint32_t editHeldSince = 0, editRanAt = 0;
@@ -418,19 +442,28 @@ static int64_t editStartOn(int day, int minutes) {
 // start. One for every day that has run meanwhile is not gone but a day on
 // (the editor left open over its time, through a sleep, say): it is the one
 // with the same length at the same time of a later day, and saving has to
-// replace that, or the day would get a second recording from then on.
+// replace that, or the day would get a second recording from then on. One
+// at intervals has moved on likewise, by a whole number of its intervals.
 static int editOriginalIndex() {
     if (!editOriginal) return -1;
     Schedule s;
     for (int i = 0; scheduleGet(i, s); i++) {
-        if (s.start == editOriginal && s.seconds == editOriginalSeconds && (s.daily != 0) == editOriginalDaily) return i;
+        if (s.start == editOriginal && s.seconds == editOriginalSeconds && s.repeat == editOriginalRepeat) return i;
     }
-    if (!editOriginalDaily) return -1;
+    if (editOriginalRepeat == REPEAT_INTERVAL) {
+        int64_t step = (int64_t)editOriginalEvery * 60;
+        for (int i = 0; step > 0 && scheduleGet(i, s); i++) {
+            if (s.repeat == REPEAT_INTERVAL && s.everyMinutes == editOriginalEvery && s.seconds == editOriginalSeconds && s.start > editOriginal &&
+                (s.start - editOriginal) % step == 0) return i;
+        }
+        return -1;
+    }
+    if (editOriginalRepeat != REPEAT_DAILY) return -1;
     time_t was = (time_t)editOriginal;
     tm wasLocal;
     localtime_r(&was, &wasLocal);
     for (int i = 0; scheduleGet(i, s); i++) {
-        if (!s.daily || s.seconds != editOriginalSeconds || s.start <= editOriginal) continue;
+        if (s.repeat != REPEAT_DAILY || s.seconds != editOriginalSeconds || s.start <= editOriginal) continue;
         time_t is = (time_t)s.start;
         tm isLocal;
         localtime_r(&is, &isLocal);
@@ -445,10 +478,17 @@ static int editOriginalIndex() {
 // come and records the rest at once. One for every day begins on the next day
 // its time comes. The screen and the Save row's press both ask here, so the
 // row never says one thing and does another.
-enum EditCheck { EDIT_OK, EDIT_PASSED, EDIT_FULL };
-static EditCheck editCheck(int day, int minutes, bool daily, int64_t now, int64_t &start) {
+// At intervals, each recording has to end before the next begins, and all of
+// them have to fit in the list of moments.
+enum EditCheck { EDIT_OK, EDIT_PASSED, EDIT_FULL, EDIT_TOO_LONG, EDIT_TOO_MANY };
+// How many recordings an interval and a span make: the first at the start,
+// the last one interval before the span is over
+static int editTimes(int every, int span) { return every > 0 ? max(1, span / every) : 1; }
+static EditCheck editCheck(int day, int minutes, int repeat, int every, int span, int seconds, int64_t now, int64_t &start) {
     start = editStartOn(day, minutes);
-    if (daily && start <= now) {
+    if (repeat == REPEAT_INTERVAL && seconds >= every * 60) return EDIT_TOO_LONG;
+    if (repeat == REPEAT_INTERVAL && editTimes(every, span) > MAX_MOMENTS) return EDIT_TOO_MANY;
+    if (repeat == REPEAT_DAILY && start <= now) {
         int today = dayKey((time_t)now);
         start = editStartOn(today, minutes);
         if (start <= now) start = editStartOn(dayAfter(today, 1), minutes);
@@ -503,6 +543,7 @@ struct ViewState {
     int spectrumContrast;
     int spectrumScale;
     bool guide;
+    bool sleepBare;
     bool sleepIntro;
     bool settingsAdvanced;
     bool quickRecord; // the recording screen shown ahead of a quick recording
@@ -518,10 +559,13 @@ struct ViewState {
     int spectrumFailed; // the analysis asked for ended without a picture: SPECTRUM_FAILED_MEMORY or _UNREADABLE
     int batteryEmpty;   // the battery-empty page, in place of everything else
     // The schedule editor's values and what is being adjusted; 0 on other screens
-    int editDay, editTime, editSeconds, editDaily, editPart;
+    int editDay, editTime, editSeconds, editRepeat, editEvery, editSpan, editPart;
+    int nextScheduleEvery, nextScheduleUntil; // recordings at intervals: minutes between them, and the last one's start (in minutes)
     int editChanging; // it changes an entry, where 0 is a new one
     int detectorMode, detectorKHz, detectorSlower; // 0 on other screens
     bool detectorRecording;
+    int charge; // ChargeState while asleep, for the sleep screen to say; 0 otherwise
+    int chargeMinutes; // ... and the minutes until full, 0 when not known
 };
 
 // What went wrong with a recording, for the main screen to say for RESULT_MS
@@ -542,13 +586,22 @@ static AudioNotice noticeToShow(uint32_t &msLeft) {
 }
 
 static ViewState currentView() {
-    static int battery = -1, usb = 0;
+    static int battery = -1, usb = 0, charge = CHARGE_NONE;
+    static ChargeEstimate chargeEstimate;
     static uint32_t batteryReadAt = 0;
     uint32_t readEvery = screen == SCREEN_SETTINGS ? SETTINGS_READ_MS : BATTERY_READ_MS;
-    if (batteryReadAt == 0 || millis() - batteryReadAt > readEvery) {
+    if (batteryReadAt == 0 || millis() - batteryReadAt > readEvery || statusStale) {
+        statusStale = false;
         battery = batteryPercent();
         usb = usbPowered();
         batteryReadAt = millis();
+        // Full stays full while the cable is in: the charger tops the battery up
+        // now and then, and the screen is not to change with it
+        int now = batteryChargeState();
+        if (now == CHARGE_CHARGING && (battery >= 100 || (charge == CHARGE_FULL && battery >= 95))) now = CHARGE_FULL;
+        charge = now;
+        // Watched awake as well, so that the sleep screen has its figure sooner
+        chargeEstimate.note(batteryReadAt, battery, charge == CHARGE_CHARGING);
     }
 
     ViewState v;
@@ -578,6 +631,12 @@ static ViewState currentView() {
     v.batteryEmpty = batteryEmptyPage;
     v.battery = battery;
     v.usb = usb;
+    if (sleeping) {
+        v.charge = testCharge >= 0 ? testCharge : charge;
+        if (testCharge >= 0) v.usb = testCharge != CHARGE_NONE;
+        if (v.battery >= 0) v.battery = max(0, v.battery - testBatteryDrop);
+        if (v.charge == CHARGE_CHARGING) v.chargeMinutes = testCharge >= 0 ? 80 : chargeEstimate.minutesLeft();
+    }
     v.sdCard = audioUsingSdCard();
     v.cardUnreadable = storageCardState() == SD_UNREADABLE;
     v.clockMinute = clockValid() ? (int)(time(nullptr) / 60) : -1;
@@ -608,6 +667,9 @@ static ViewState currentView() {
     Schedule next;
     int nextIndex;
     v.nextScheduleMinute = clockValid() && scheduleNext(time(nullptr), next, nextIndex) ? (int)(next.start / 60) : -1;
+    bool atIntervals = v.nextScheduleMinute >= 0 && next.repeat == REPEAT_INTERVAL;
+    v.nextScheduleEvery = atIntervals ? next.everyMinutes : 0;
+    v.nextScheduleUntil = atIntervals ? (int)(scheduleLastStart(next) / 60) : 0;
     v.scheduleCount = scheduleCount();
     v.spectrumMoment = spectrumMoment;
     v.spectrumReady = screen == SCREEN_SPECTRUM && spectrumResult(spectrumMoment) != nullptr;
@@ -618,6 +680,7 @@ static ViewState currentView() {
     v.spectrumContrast = spectrumContrast;
     v.spectrumScale = spectrumScale;
     v.guide = showGuide;
+    v.sleepBare = sleepBare;
     v.sleepIntro = sleepIntro;
     v.settingsAdvanced = settingsAdvanced;
     v.quickRecord = quickRecordScreen;
@@ -627,7 +690,9 @@ static ViewState currentView() {
         v.editDay = editDay;
         v.editTime = editTime;
         v.editSeconds = editSeconds;
-        v.editDaily = editDaily;
+        v.editRepeat = editRepeat;
+        v.editEvery = editEvery;
+        v.editSpan = editSpan;
         v.editPart = editPart;
         v.editChanging = editOriginal != 0;
     }
@@ -1199,6 +1264,13 @@ static void drawNewRecordingRow(int y, uint16_t fg, bool isSelected, const ViewS
     if (isSelected && why) drawTextRight(SW - MARGIN, cy + 8, &Text22, why, fg);
 }
 
+// "every 15 min", "every hour", "every 2 hours": the interval of recordings at intervals
+static void formatEvery(char *buf, size_t len, int minutes, bool capital) {
+    if (minutes == 60) snprintf(buf, len, "%cvery hour", capital ? 'E' : 'e');
+    else if (minutes > 60 && minutes % 60 == 0) snprintf(buf, len, "%cvery %d hours", capital ? 'E' : 'e', minutes / 60);
+    else snprintf(buf, len, "%cvery %d min", capital ? 'E' : 'e', minutes);
+}
+
 // When the next scheduled recording is, and how long it lasts
 static void drawNextScheduledRow(int y, uint16_t fg, const ViewState &v) {
     int lineY = y + 40;
@@ -1217,7 +1289,9 @@ static void drawNextScheduledRow(int y, uint16_t fg, const ViewState &v) {
     char when[24], length[12];
     formatLocal(when, sizeof(when), "%a %e %b, %H:%M", (time_t)next.start);
     formatTime(length, sizeof(length), next.seconds);
-    snprintf(buf, sizeof(buf), "%s  -  %s%s", when, length, next.daily ? "  -  every day" : "");
+    char every[20] = "every day";
+    if (next.repeat == REPEAT_INTERVAL) formatEvery(every, sizeof(every), next.everyMinutes, false);
+    snprintf(buf, sizeof(buf), "%s  -  %s%s%s", when, length, next.repeat != REPEAT_ONCE ? "  -  " : "", next.repeat != REPEAT_ONCE ? every : "");
     drawText(MARGIN + 44, y + 70, &Text17, buf, fg);
     if (v.scheduleCount > 1) {
         snprintf(buf, sizeof(buf), "+%d more", v.scheduleCount - 1);
@@ -1478,7 +1552,7 @@ static void drawCalendar(const ViewState &v) {
 // The rows' icons (icons.h), in the order of SettingsRow
 static const int ROW_ICON_SIZE = IconRowGainSize;
 static const uint8_t *const ROW_ICONS[SET_ROWS] = {IconRowGain, IconRowNormalize, IconRowVarispeed, IconRowTilt, IconRowUltrasound, IconRowSchedule, IconRowWeb, IconRowHotspot, IconRowSync,
-                                                   IconRowGuide, IconRowCardReader, IconRowUsbMic, IconRowFormat, IconRowUpdate, IconRowReset, IconRowAdvanced};
+                                                   IconRowGuide, IconRowCardReader, IconRowUsbMic, IconRowFormat, IconRowUpdate, IconRowReset, IconRowAdvanced, IconRowSleepScreen};
 
 static void settingsRowText(SettingsRow row, const ViewState &v, const char *&title, char *detail, size_t len,
                             bool &enabled) {
@@ -1515,6 +1589,10 @@ static void settingsRowText(SettingsRow row, const ViewState &v, const char *&ti
     case SET_ADVANCED:
         title = "Advanced settings";
         snprintf(detail, len, "Varispeed, tilt, ultrasound, normalizing");
+        break;
+    case SET_SLEEP_SCREEN:
+        title = "Sleep screen";
+        snprintf(detail, len, v.sleepBare ? "Only the quote" : "With the name and the battery");
         break;
     case SET_NORMALIZE:
         title = "Normalize recordings";
@@ -1768,14 +1846,21 @@ static void drawScheduleScreen(const ViewState &v) {
             continue;
         }
 
-        char when[32], length[12], detail[48];
-        formatLocal(when, sizeof(when), s.daily ? "Every day, %H:%M:%S" : "%a %e %b, %H:%M:%S", (time_t)s.start);
+        char when[32], length[12], detail[64];
+        if (s.repeat == REPEAT_INTERVAL) formatEvery(when, sizeof(when), s.everyMinutes, true);
+        else formatLocal(when, sizeof(when), s.repeat == REPEAT_DAILY ? "Every day, %H:%M:%S" : "%a %e %b, %H:%M:%S", (time_t)s.start);
         formatTime(length, sizeof(length), s.seconds);
         drawText(MARGIN, y + 33, &Bold22, when, fg);
         drawTextRight(SW - MARGIN, y + 33, &Mono22, length, fg);
         char in[24];
         formatIn(in, sizeof(in), v.clockMinute >= 0 ? s.start - (int64_t)v.clockMinute * 60 : 0);
-        if (s.daily) {
+        if (s.repeat == REPEAT_INTERVAL) {
+            // When the next one is, how many are still to come, and when the last one is
+            char next[12], last[24];
+            formatLocal(next, sizeof(next), "%H:%M", (time_t)s.start);
+            formatLocal(last, sizeof(last), "%e %b %H:%M", (time_t)scheduleLastStart(s));
+            snprintf(detail, sizeof(detail), "next %s, %d left, until %s", next, s.left, last);
+        } else if (s.repeat == REPEAT_DAILY) {
             char next[24];
             formatLocal(next, sizeof(next), "%a %e %b", (time_t)s.start);
             snprintf(detail, sizeof(detail), "next on %s, %s", next, in);
@@ -1817,15 +1902,16 @@ static void drawEditValue(int x, int baseline, int width, int pad, const char *t
 // change it.
 static void drawScheduleEdit(const ViewState &v) {
     drawSubHeader(v, "Schedule", v.editChanging ? "Change recording" : "New recording");
-    static const char *const titles[EDIT_ROWS] = {"Day", "Time", "Length", "Repeat", "Save"};
+    static const char *const titles[EDIT_ROWS] = {"Day", "Time", "Length", "Repeat", "For", "Save"};
     const int rowH = 80, right = SW - MARGIN;
     int64_t now = (int64_t)v.clockMinute * 60, start;
-    EditCheck check = editCheck(v.editDay, v.editTime, v.editDaily, now, start);
-    for (int row = 0; row < EDIT_ROWS; row++) {
-        int y = LIST_TOP + row * rowH, baseline = y + 48;
-        bool isSelected = row == v.selected, marked = isSelected && v.editPart != PART_NONE;
+    EditCheck check = editCheck(v.editDay, v.editTime, v.editRepeat, v.editEvery, v.editSpan, v.editSeconds, now, start);
+    for (int place = 0; place < editRowCount(v.editRepeat); place++) {
+        int row = editRowAt(place, v.editRepeat);
+        int y = LIST_TOP + place * rowH, baseline = y + 48;
+        bool isSelected = place == v.selected, marked = isSelected && v.editPart != PART_NONE;
         if (isSelected) canvas->fillRoundRect(MARGIN - 12, y + 4, SW - 2 * MARGIN + 24, rowH - 8, 12, INK);
-        else if (row > 0 && row - 1 != v.selected) dottedLine(MARGIN, SW - MARGIN, y);
+        else if (place > 0 && place - 1 != v.selected) dottedLine(MARGIN, SW - MARGIN, y);
         uint16_t fg = isSelected ? PAPER : INK;
         drawText(MARGIN, baseline, row == EDIT_SAVE && check != EDIT_OK ? &Text22 : &Bold22, titles[row], fg);
 
@@ -1868,13 +1954,26 @@ static void drawScheduleEdit(const ViewState &v) {
             formatLength(value, sizeof(value), v.editSeconds);
             break;
         case EDIT_REPEAT:
-            snprintf(value, sizeof(value), v.editDaily ? "Every day" : "Once");
+            if (v.editRepeat == REPEAT_INTERVAL) formatEvery(value, sizeof(value), v.editEvery, true);
+            else snprintf(value, sizeof(value), v.editRepeat == REPEAT_DAILY ? "Every day" : "Once");
+            break;
+        case EDIT_FOR: // "24 h", "3 days"
+            if (v.editSpan >= 2880 && v.editSpan % 1440 == 0) snprintf(value, sizeof(value), "%d days", v.editSpan / 1440);
+            else formatLength(value, sizeof(value), v.editSpan * 60);
             break;
         default: // Save: when it will record, or why it can't be saved
             if (check == EDIT_PASSED) {
                 snprintf(value, sizeof(value), "That time has passed");
             } else if (check == EDIT_FULL) {
                 snprintf(value, sizeof(value), "The schedule is full");
+            } else if (check == EDIT_TOO_LONG) {
+                snprintf(value, sizeof(value), "Too long for the interval");
+            } else if (check == EDIT_TOO_MANY) {
+                snprintf(value, sizeof(value), "More than %d recordings", MAX_MOMENTS);
+            } else if (v.editRepeat == REPEAT_INTERVAL) {
+                char in[24];
+                formatIn(in, sizeof(in), start - now);
+                snprintf(value, sizeof(value), "%d times, first %s", editTimes(v.editEvery, v.editSpan), in);
             } else {
                 char in[24];
                 formatIn(in, sizeof(in), start - now);
@@ -1896,9 +1995,11 @@ static void drawUnscheduleDialog(const ViewState &v) {
     for (int i = 0; scheduleGet(i, s); i++) {
         if (s.start != unscheduleStart) continue;
         char when[24], length[12];
-        formatLocal(when, sizeof(when), s.daily ? "every day %H:%M" : "%e %b %H:%M", (time_t)s.start);
+        if (s.repeat == REPEAT_INTERVAL) formatEvery(when, sizeof(when), s.everyMinutes, false);
+        else formatLocal(when, sizeof(when), s.repeat == REPEAT_DAILY ? "every day %H:%M" : "%e %b %H:%M", (time_t)s.start);
         formatTime(length, sizeof(length), s.seconds);
-        snprintf(detail, sizeof(detail), "%s  -  %s", when, length);
+        if (s.repeat == REPEAT_INTERVAL) snprintf(detail, sizeof(detail), "%s  -  %s  -  %d left", when, length, s.left);
+        else snprintf(detail, sizeof(detail), "%s  -  %s", when, length);
     }
     drawConfirm(v, [] { iconClock(SW / 2, CONFIRM_Y + 52, 30, INK); }, "Remove scheduled recording?", detail, "Remove");
 }
@@ -3006,37 +3107,82 @@ static int drawQuoteMark(int x, int y) {
 }
 
 // The quote is the page: left-aligned like a book, as large as it fits,
-// centred between the header (asleep since when, what it holds) and the
-// footer (how to wake)
-static void drawSleepScreen(const ViewState &v) {
-    drawText(MARGIN, TITLE_BASELINE, &Bold22, "Zvukopis", INK);
-    drawStatus(SW - MARGIN, TITLE_BASELINE, v);
-    char buf[48];
-    if (v.clockMinute >= 0) {
-        char since[12];
-        formatLocal(since, sizeof(since), "%H:%M", (time_t)v.clockMinute * 60);
-        snprintf(buf, sizeof(buf), "Asleep since %s", since);
-    } else {
-        snprintf(buf, sizeof(buf), "Asleep, clock not set");
+// centred between the top rows and the bottom of the screen
+
+// The right of the sleep screen's top row: the battery, and while the cable
+// is in, the bolt before it; while it charges and the time is known, also
+// how long it still takes, "1h 20m to 100%". No card: asleep, nobody needs it.
+static void drawSleepStatus(const ViewState &v) {
+    int x = SW - MARGIN, cy = TITLE_BASELINE - 8;
+    char buf[24];
+    if (v.battery >= 0) {
+        x = iconBattery(x, cy, v.battery) - 8;
+        snprintf(buf, sizeof(buf), "%d%%", v.battery);
+        drawTextRight(x, TITLE_BASELINE, STATUS_FONT, buf, INK);
+        x -= textWidth(STATUS_FONT, buf) + 10;
     }
-    drawText(MARGIN, SECOND_BASELINE, &Text22, buf, INK);
-    if (v.nextScheduleMinute >= 0) {
+    if (!v.usb) return;
+    iconBolt(x - 6, cy);
+    x -= 26;
+    if (v.charge != CHARGE_CHARGING || v.chargeMinutes <= 0) return;
+    int hours = v.chargeMinutes / 60, minutes = v.chargeMinutes % 60;
+    if (hours && minutes) snprintf(buf, sizeof(buf), "%dh %dm to 100%%", hours, minutes);
+    else if (hours) snprintf(buf, sizeof(buf), "%dh to 100%%", hours);
+    else snprintf(buf, sizeof(buf), "%dm to 100%%", minutes);
+    drawTextRight(x, TITLE_BASELINE, STATUS_FONT, buf, INK);
+}
+
+// What the sleep screen says about recordings that are planned: when the next
+// one is, or for recordings at intervals how often and until when (the next
+// time would be out of date after the first of them, and the sleeping screen
+// is not redrawn for each). Also that the clock is not set, when recordings
+// wait for it. Empty when there is nothing to say.
+static void sleepPlanText(const ViewState &v, char *buf, size_t len) {
+    buf[0] = 0;
+    if (v.nextScheduleMinute >= 0 && v.nextScheduleEvery > 0) { // "Records every 15 min until 19 Dec 12:00"
+        char every[20], until[16];
+        formatEvery(every, sizeof(every), v.nextScheduleEvery, false);
+        time_t last = (time_t)v.nextScheduleUntil * 60;
+        bool today = v.clockMinute >= 0 && dayKey(last) == dayKey((time_t)v.clockMinute * 60);
+        formatLocal(until, sizeof(until), today ? "%H:%M" : "%e %b %H:%M", last);
+        snprintf(buf, len, "Records %s until %s", every, until);
+    } else if (v.nextScheduleMinute >= 0) {
         char when[16];
         time_t next = (time_t)v.nextScheduleMinute * 60;
         bool today = v.clockMinute >= 0 && dayKey(next) == dayKey((time_t)v.clockMinute * 60);
         formatLocal(when, sizeof(when), today ? "%H:%M" : "%e %b %H:%M", next);
-        snprintf(buf, sizeof(buf), "records at %s", when);
-    } else {
-        snprintf(buf, sizeof(buf), "%d moment%s", v.momentCount, v.momentCount == 1 ? "" : "s");
+        snprintf(buf, len, "Records at %s", when);
+    } else if (v.scheduleCount > 0 && v.clockMinute < 0) {
+        strlcpy(buf, "Clock not set: nothing will record", len);
     }
-    drawTextRight(SW - MARGIN, SECOND_BASELINE, &Text22, buf, INK);
-    canvas->fillRect(MARGIN, HEADER_LINE_Y, SW - 2 * MARGIN, 2, INK);
+}
+
+static void drawSleepScreen(const ViewState &v) {
+    // The top row: the name, and the battery with what the cable does. Under
+    // it a row for the recordings that are planned, only when there are any:
+    // somebody who put the device out to record has to see that it will.
+    // With the top row hidden (Advanced settings) the name, the battery and
+    // the line go: the quote, and above it only the recordings that are planned.
+    char plan[48];
+    sleepPlanText(v, plan, sizeof(plan));
+    bool status = !v.sleepBare;
+    if (!v.sleepBare) drawText(MARGIN, TITLE_BASELINE, &Bold22, "Zvukopis", INK);
+    if (status) drawSleepStatus(v);
+    if (plan[0]) {
+        int baseline = status ? SECOND_BASELINE : TITLE_BASELINE;
+        // The longest, recordings at intervals with the day they end, in a smaller size
+        iconClock(MARGIN + 11, baseline - 8, 11, INK);
+        drawText(MARGIN + 34, baseline, fittingFont(plan, SW - 2 * MARGIN - 34, &Bold22, &Text22, &Text17), plan, INK);
+    }
+    const int ruleY = plan[0] && status ? HEADER_LINE_Y : TITLE_BASELINE + 16;
+    if (!v.sleepBare) canvas->fillRect(MARGIN, ruleY, SW - 2 * MARGIN, 2, INK);
+    const int listTop = ruleY + 16;
 
     // How to wake: the PWR button is on the right edge, about 5 mm above the
     // rocker (which sits beside the first list row), so the pointer goes there;
     // and the rocker itself: holding it in records at once. Both are part of
     // the button guide, so they go with it.
-    const int py = LIST_TOP + 4, ry = LIST_TOP + 48;
+    const int py = listTop + 4, ry = listTop + 48;
     const bool pointers = v.guide || v.sleepIntro; // the introduction always says how to wake
     if (pointers) {
         canvas->fillRect(SW - 30, py - 2, 16, 5, INK);
@@ -3047,7 +3193,8 @@ static void drawSleepScreen(const ViewState &v) {
         drawText(42, ry + 8, &Text22, "Hold in to record", INK);
     }
 
-    const int top = pointers ? ry + 30 : LIST_TOP + 36, bottom = SH - 36, width = SW - 2 * MARGIN; // below both pointers
+    const int top = pointers ? ry + 30 : listTop + 36, width = SW - 2 * MARGIN; // below both pointers
+    const int bottom = SH - 36;
     if (v.sleepIntro) {
         // What it is, how to wake it, where its guide is; the sentences are the guide's own
         int y = drawWrapped(MARGIN, top + 40, width, 36, &Bold27, "Zvukopis is a pocket recorder for sonic moments.", true, false);
@@ -3162,7 +3309,7 @@ static void drawFooter(const ViewState &v) {
         menuKeys = false;
     } else if (v.screen == SCREEN_SETTINGS) {
         // In the order of SettingsRow
-        static const char *const presses[SET_ROWS] = {"Change", "Turn on or off", "Change", "Change", "Change", "Open", "Start", "Start", "Sync now", "Hide", "Start", "Start", "Format...", "How", "Reset...", "Open"};
+        static const char *const presses[SET_ROWS] = {"Change", "Turn on or off", "Change", "Change", "Change", "Open", "Start", "Start", "Sync now", "Hide", "Start", "Start", "Format...", "How", "Reset...", "Open", "Change"};
         rocker[nr++] = {HINT_UPDOWN, "Select"};
         rocker[nr++] = {HINT_CLICK, v.selected == ROW_BACK ? "Back" : presses[settingsRowAt(v.settingsAdvanced, v.selected)]};
         rocker[nr++] = {HINT_HOLD_CLICK, "Hold: back"};
@@ -3204,9 +3351,9 @@ static void drawFooter(const ViewState &v) {
             int64_t start;
             rocker[nr++] = {HINT_UPDOWN, "Select"};
             if (v.selected == ROW_BACK) rocker[nr++] = {HINT_CLICK, "Back"};
-            else if (v.selected != EDIT_SAVE) rocker[nr++] = {HINT_CLICK, "Change"};
-            else if (editCheck(v.editDay, v.editTime, v.editDaily, (int64_t)v.clockMinute * 60, start) == EDIT_OK) rocker[nr++] = {HINT_CLICK, "Save"};
-            if (v.selected != EDIT_SAVE) rocker[nr++] = {HINT_HOLD_CLICK, "Hold: back"};
+            else if (editRowAt(v.selected, v.editRepeat) != EDIT_SAVE) rocker[nr++] = {HINT_CLICK, "Change"};
+            else if (editCheck(v.editDay, v.editTime, v.editRepeat, v.editEvery, v.editSpan, v.editSeconds, (int64_t)v.clockMinute * 60, start) == EDIT_OK) rocker[nr++] = {HINT_CLICK, "Save"};
+            if (editRowAt(v.selected, v.editRepeat) != EDIT_SAVE) rocker[nr++] = {HINT_HOLD_CLICK, "Hold: back"};
         }
     } else if (v.screen == SCREEN_DETECTOR) {
         bool tuning = v.detectorMode == DETECT_HETERODYNE;
@@ -3381,6 +3528,8 @@ static void pushFull() {
 // after CLEANS_BEFORE_FULL of these in a row comes a full one. Going to sleep
 // is always a full one, and starts the count again.
 static const int CLEANS_BEFORE_FULL = 8;
+static const int SLEEP_BATTERY_STEP = 5;     // points the sleep screen's battery figure may be behind, on battery
+static const int SLEEP_CHARGE_PARTIALS = 10; // partial refreshes of the sleep screen while it charges, before a full one
 
 static void pushClean() {
     if (!asleepFrame || cleans >= CLEANS_BEFORE_FULL) {
@@ -3434,6 +3583,7 @@ static void displayTask(void *) {
     int partials = 0;     // partial refreshes since the last full one
     int playPartials = 0; // those of them made while a moment played
     for (;;) {
+        uint32_t chargeAsked = chargeAsk;
         uint32_t ask = napAsk; // read before the look: the answer below then covers all that was asked about
         ViewState v = currentView();
         bool changed = memcmp(&v, &shown, sizeof(v)) != 0;
@@ -3453,6 +3603,37 @@ static void displayTask(void *) {
             panelAsleep = v.sleeping || v.batteryEmpty;
             shown = v;
             partials = playPartials = 0;
+        } else if (v.sleeping && !v.batteryEmpty && !shown.sleepBare && (v.charge != shown.charge || (v.charge == CHARGE_CHARGING && (v.battery != shown.battery || v.chargeMinutes != shown.chargeMinutes)) ||
+                    (v.charge == CHARGE_NONE && v.battery >= 0 && shown.battery >= 0 && abs(v.battery - shown.battery) >= SLEEP_BATTERY_STEP))) {
+            // The cable went in or out, the battery filled up, its figure moved
+            // on while it charges, or it fell behind by a step on battery (a
+            // partial refresh then, the cheapest there is). The sleep screen as it was drawn,
+            // with only that changed. Off the cable a full refresh, for a
+            // clean picture that may stay for weeks; otherwise a partial
+            // one, with a full one after every few.
+            static int chargePartials = 0;
+            ViewState s = shown;
+            s.usb = v.usb;
+            s.battery = v.battery;
+            s.charge = v.charge;
+            s.chargeMinutes = v.chargeMinutes;
+            Serial.printf("[display] sleep screen: %s, %d%%\n", v.charge == CHARGE_NONE ? "off the cable" : v.charge == CHARGE_FULL ? "fully charged" : v.charge == CHARGE_CHARGING ? "charging" : "on USB power", v.battery);
+            render(s);
+            bool clean = (v.charge != shown.charge && v.charge == CHARGE_NONE) || !asleepFrameValid || chargePartials >= SLEEP_CHARGE_PARTIALS;
+            if (clean) {
+                pushFull();
+                chargePartials = 0;
+            } else {
+                uint32_t start = millis();
+                EPD_3IN97_Init(); // its hardware reset ends the panel's deep sleep
+                EPD_3IN97_Display_Partial_From(asleepFrame, canvas->getBuffer());
+                chargePartials++;
+                Serial.printf("[display] partial refresh of the sleep screen took %lu ms\n", millis() - start);
+            }
+            asleepFrameValid = asleepFrame != nullptr;
+            if (asleepFrameValid) memcpy(asleepFrame, canvas->getBuffer(), FRAME_BYTES);
+            EPD_3IN97_Sleep();
+            shown = s;
         } else if (v.sleeping || v.batteryEmpty) {
             pushed = false; // leave the sleeping panel alone
         } else if (shown.sleeping) {
@@ -3507,6 +3688,7 @@ static void displayTask(void *) {
             pushed = false;
         }
         fullRefreshDue = partials >= FULL_REFRESH_EVERY;
+        chargeAck = chargeAsked; // the sleep screen says what the cable does, as of this look
         if (!pushed) napAck = ask; // looked after the request and found nothing to draw: the chip may doze
         if (screenshotRequested) {
             screenshotRequested = false;
@@ -3521,6 +3703,7 @@ void uiStart() {
         Preferences prefs;
         prefs.begin("zvukopis", true);
         showGuide = prefs.getBool("guide", true);
+        sleepBare = prefs.getBool("bare", false);
 #ifdef GUIDE_ALWAYS // a test build
         showGuide = true;
 #endif
@@ -3846,9 +4029,13 @@ static void openScheduleEdit(int index) {
         localtime_r(&start, &local);
         editOriginal = s.start;
         editOriginalSeconds = s.seconds;
-        editOriginalDaily = s.daily != 0;
+        editOriginalRepeat = s.repeat;
+        editOriginalEvery = s.everyMinutes;
         editSeconds = s.seconds;
-        editDaily = s.daily;
+        editRepeat = s.repeat;
+        // What is left of recordings at intervals: saved unchanged, they end when they were set to
+        editEvery = s.repeat == REPEAT_INTERVAL ? s.everyMinutes : 15;
+        editSpan = s.repeat == REPEAT_INTERVAL ? s.left * s.everyMinutes : 1440;
     } else {
         // A new one: the next five-minute mark and five minutes more, so the
         // time lies ahead and there is a moment to save it in; today, or
@@ -3861,7 +4048,9 @@ static void openScheduleEdit(int index) {
         mktime(&local); // carries the minutes over into the hour and the day
         editOriginal = 0;
         editSeconds = 60;
-        editDaily = false;
+        editRepeat = REPEAT_ONCE;
+        editEvery = 15;
+        editSpan = 1440;
     }
     editDay = (local.tm_year + 1900) * 10000 + (local.tm_mon + 1) * 100 + local.tm_mday;
     editTime = local.tm_hour * 60 + local.tm_min;
@@ -3882,9 +4071,13 @@ static void closeScheduleEdit() {
 // while the Save row says why it can't be saved.
 static void saveScheduleEdit() {
     Schedule fresh = {}, old, s;
-    if (!clockValid() || editCheck(editDay, editTime, editDaily, time(nullptr), fresh.start) != EDIT_OK) return;
+    if (!clockValid() || editCheck(editDay, editTime, editRepeat, editEvery, editSpan, editSeconds, time(nullptr), fresh.start) != EDIT_OK) return;
     fresh.seconds = editSeconds;
-    fresh.daily = editDaily;
+    fresh.repeat = editRepeat;
+    if (editRepeat == REPEAT_INTERVAL) {
+        fresh.everyMinutes = editEvery;
+        fresh.left = editTimes(editEvery, editSpan);
+    }
     // The old one goes first, since a full schedule has no room for both; it
     // comes back should the new one be refused after all
     int index = editOriginalIndex();
@@ -3896,7 +4089,7 @@ static void saveScheduleEdit() {
     }
     int row = 0;
     for (int i = 0; scheduleGet(i, s); i++) {
-        if (s.start == fresh.start && s.seconds == fresh.seconds && s.daily == fresh.daily) {
+        if (s.start == fresh.start && s.seconds == fresh.seconds && s.repeat == fresh.repeat) {
             row = 1 + i;
             break;
         }
@@ -3949,7 +4142,31 @@ static bool editStep(int direction, bool running) {
             }
             return false;
         }
-        editDaily = !editDaily; // Repeat: once, or every day
+        if (editRowAt(selected, editRepeat) == EDIT_FOR) {
+            // The spans in the list, stopping at its ends; one from outside
+            // it (what is left of a series under way) comes inside with a step
+            int span = editSpan;
+            for (int i = 0; i < EDIT_SPAN_COUNT; i++) {
+                int choice = EDIT_SPANS[direction > 0 ? i : EDIT_SPAN_COUNT - 1 - i];
+                if (direction > 0 ? choice > span : choice < span) {
+                    editSpan = choice;
+                    return true;
+                }
+            }
+            return false;
+        }
+        { // Repeat: once, every day, or one of the intervals; round and round
+            int at = 0;
+            for (int i = 0; i < EDIT_REPEAT_COUNT; i++) {
+                if (EDIT_REPEATS[i].repeat == editRepeat && (editRepeat != REPEAT_INTERVAL || EDIT_REPEATS[i].every >= editEvery)) {
+                    at = i;
+                    break;
+                }
+            }
+            at = (at + direction + EDIT_REPEAT_COUNT) % EDIT_REPEAT_COUNT;
+            editRepeat = EDIT_REPEATS[at].repeat;
+            if (editRepeat == REPEAT_INTERVAL) editEvery = EDIT_REPEATS[at].every;
+        }
         return true;
     default:
         return false;
@@ -3984,20 +4201,20 @@ static void handleScheduleEdit(ButtonEvent event) {
     }
     switch (event) {
     case BTN_UP: // wraps, as in Settings: Save is one press from Back
-        selected = selected > ROW_BACK ? selected - 1 : EDIT_ROWS - 1;
+        selected = selected > ROW_BACK ? selected - 1 : editRowCount(editRepeat) - 1;
         break;
     case BTN_DOWN:
-        selected = selected < EDIT_ROWS - 1 ? selected + 1 : ROW_BACK;
+        selected = selected < editRowCount(editRepeat) - 1 ? selected + 1 : ROW_BACK;
         break;
     case BTN_CLICK:
         if (selected == ROW_BACK) closeScheduleEdit();
-        else if (selected == EDIT_SAVE) saveScheduleEdit();
+        else if (editRowAt(selected, editRepeat) == EDIT_SAVE) saveScheduleEdit();
         else editPart = selected == EDIT_TIME ? PART_HOURS : PART_VALUE;
         break;
     case BTN_LONG_CLICK:
         // Not on Save: a firm press there counts as a hold, and going back
         // would throw away what was set, on a screen that then looks saved
-        if (selected != EDIT_SAVE) closeScheduleEdit();
+        if (editRowAt(selected, editRepeat) != EDIT_SAVE) closeScheduleEdit();
         break;
     default:
         break;
@@ -4171,6 +4388,14 @@ static void handleSettings(ButtonEvent event) {
         case SET_NORMALIZE:
             audioSetAutoNormalize(!audioAutoNormalize());
             break;
+        case SET_SLEEP_SCREEN: {
+            sleepBare = !sleepBare;
+            Preferences prefs;
+            prefs.begin("zvukopis", false);
+            prefs.putBool("bare", sleepBare);
+            prefs.end();
+            break;
+        }
         case SET_TILT:
             if (motionAvailable()) openOverlay(OVERLAY_TILT, 0);
             break;
@@ -4579,6 +4804,31 @@ bool uiReadyToNap(uint32_t since) {
     return napAck == ask; // no answer in time: it is drawing, and the next pass of the loop asks again
 }
 
+void uiSleepPowerChanged() {
+    if (!sleeping || !displayTaskHandle) return;
+    statusStale = true;
+    uint32_t ask = ++chargeAsk, start = millis();
+    xTaskNotifyGive(displayTaskHandle);
+    while (chargeAck != ask && millis() - start < SLEEP_SCREEN_TIMEOUT_MS) delay(10);
+}
+
+// The gauge's reading is only what says when to look: the figure on the screen
+// is the steadied one, which the look itself takes. So a look is asked for when
+// the gauge has moved two points since the last one, some fifty times in a
+// charge, and most looks find nothing to draw.
+void uiSleepBattery(int gaugePercent) {
+    static int lookedAt = -1;
+    if (!sleeping || gaugePercent == -1) return;
+    if (gaugePercent >= 0 && lookedAt >= 0 && abs(gaugePercent - lookedAt) < 2) return;
+    bool first = lookedAt < 0;
+    lookedAt = gaugePercent;
+    if (!first) uiSleepPowerChanged();
+}
+
+void uiTestBattery() { testBatteryDrop = testBatteryDrop + 5; }
+
+void uiTestCharge() { testCharge = testCharge >= CHARGE_USB_ONLY ? -1 : testCharge + 1; }
+
 uint32_t uiMsUntilNextChange() {
     uint32_t now = millis();
     uint32_t idle = now - lastActivity;
@@ -4673,6 +4923,7 @@ void uiShowSleepScreen(bool on) {
         batteryEmptyPage = false;
         panelAsleep = false;
     }
+    if (on) statusStale = true; // the cable and the battery as they are now, not as they were up to half a minute ago
     sleeping = on;
     if (!on) {
         if (!wokenOnce) { // woken for the first time: quotes from the next sleep on

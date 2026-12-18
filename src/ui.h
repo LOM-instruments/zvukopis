@@ -29,6 +29,17 @@ uint32_t uiMsUntilNextChange();
 // Off: wakes the panel and redraws, in the background (a partial refresh; the
 // full one follows once the buttons have been left alone).
 void uiShowSleepScreen(bool on);
+// While asleep: the cable went in or out. The sleep screen is drawn again, to
+// say that the battery charges or to stop saying so, and this returns when the
+// panel is at rest again, so that the chip may sleep.
+void uiSleepPowerChanged();
+// While asleep on battery, at each of the chip's short wake-ups, with the
+// gauge's reading that was taken there anyway: when the battery's figure on the
+// sleep screen has fallen behind by SLEEP_BATTERY_STEP points, the screen is
+// drawn again. Returns when the panel is at rest.
+void uiSleepBattery(int gaugePercent);
+void uiTestBattery(); // a test build: five points less than there are
+void uiTestCharge(); // a test build: the next of the charge states, in place of the real one
 bool uiCanRecord(); // not while the SD card is open as a USB drive
 // Woken by a hold of the rocker: shows the recording screen (and waits for the
 // panel, so the refresh is over before the recording starts), then the

@@ -313,6 +313,18 @@ bool usbPowered() {
     return pmu.isVbusGood();
 }
 
+ChargeState batteryChargeState() {
+    if (!pmuReady) return CHARGE_NONE;
+    PmuAccess access;
+    if (!pmu.isVbusGood()) return CHARGE_NONE;
+    if (!pmu.isBatteryConnect()) return CHARGE_USB_ONLY;
+    if (pmu.isCharging()) return CHARGE_CHARGING;
+    // The charger has stopped. That is a full battery when the gauge agrees;
+    // the charger also tops a full battery up now and then, which the screen
+    // need not report, so "charging" at 100 % is full as well (see the caller)
+    return pmu.getChargerStatus() == XPOWERS_AXP2101_CHG_DONE_STATE || pmu.getBatteryPercent() >= 97 ? CHARGE_FULL : CHARGE_USB_ONLY;
+}
+
 bool boardPowerReady() { return pmuReady; }
 
 bool batteryLow() {

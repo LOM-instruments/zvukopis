@@ -28,6 +28,9 @@ bool audioRailsPower(bool on);
 // though no charge is gone. batteryLow() and batteryEmpty() still go by the
 // gauge and the voltage as they are: the sag is real for the power chip.
 int batteryPercent();
+// What the cable is doing for the battery
+enum ChargeState { CHARGE_NONE, CHARGE_CHARGING, CHARGE_FULL, CHARGE_USB_ONLY }; // the last: on USB, and the battery is not being charged (none is there, or it is too warm or too cold)
+ChargeState batteryChargeState();
 int batteryGaugePercent(); // the gauge's own reading, unsteadied
 // The board's temperature in degrees Celsius from its SHTC3 sensor, read at
 // most once a minute (the sensor sleeps in between); NAN when it gave none.

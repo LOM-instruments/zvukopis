@@ -417,7 +417,23 @@ function addSchedule(){
  const d=$('date').value,tm=$('time').value.trim();
  if(!d){alert('Choose a date');return}
  if(!/^([01]?[0-9]|2[0-3]):[0-5][0-9](:[0-5][0-9])?$/.test(tm)){alert('Write the time as 24-hour HH:MM, for example 06:30');return}
- post('/schedule/add?date='+d+'&time='+tm+'&seconds='+$('len').value+'&daily='+($('daily').checked?1:0))}
+ const r=$('rep').value;
+ post('/schedule/add?date='+d+'&time='+tm+'&seconds='+$('len').value+'&daily='+(r=='day'?1:0)+(r>0?'&every='+r+'&span='+$('span').value:''))}
+function repChanged(){$('spanl').hidden=!($('rep').value>0);planText()}
+function words(s){s=+s;const h=Math.floor(s/3600),m=Math.floor(s%3600/60),x=s%60,w=(n,u)=>n?n+' '+u+(n>1?'s':''):'';
+ return[w(h,'hour'),w(m,'minute'),w(x,'second')].filter(Boolean).join(' ')}
+function planText(){const o=$('plan');if(!o)return;
+ const d=$('date').value,tm=$('time').value.trim(),r=$('rep').value,len=+$('len').value;
+ if(!d||!/^([01]?[0-9]|2[0-3]):[0-5][0-9](:[0-5][0-9])?$/.test(tm)){o.textContent='';return}
+ const p=tm.split(':'),t0=new Date(d+'T'+('0'+p[0]).slice(-2)+':'+p[1]+':'+(p[2]||'00'));
+ const day=x=>x.toLocaleDateString('en-GB',{weekday:'short',day:'numeric',month:'short'}),hm=x=>x.toTimeString().slice(0,p[2]?8:5);
+ let s='Records for '+words(len);
+ if(r=='day')s+=' every day at '+hm(t0)+', first on '+day(t0)+'.';
+ else if(r>0){const n=Math.max(1,Math.floor($('span').value/r)),last=new Date(t0.getTime()+(n-1)*r*60000);
+  s+=' every '+(r==60?'hour':r>60?r/60+' hours':r+' minutes')+', from '+day(t0)+' '+hm(t0)+' until '+day(last)+' '+hm(last)+'. That is '+n+' recording'+(n>1?'s':'')+'.';
+  if(len>=r*60)s='The length has to be shorter than the interval.';else if(n>MOST)s+=' Zvukopis takes '+MOST+' at most.'}
+ else s+=' on '+day(t0)+' at '+hm(t0)+'.';
+ o.textContent=s}
 function unschedule(s){post('/schedule/remove?start='+s)}
 function catRows(){return document.querySelectorAll('#cats .row[data-slot]')}
 function catButtons(){const n=catRows().length;$('addcat').style.display=n<CATEGORY_MAX?'':'none';$('removecat').style.display=n>1?'':'none'}
@@ -473,7 +489,7 @@ async function poll(){
   for(const d of document.querySelectorAll('.del'))d.disabled=busy;
   if(st.list!==LIST||(st.notice&&st.notice!==NOTICE))location.reload();
  }catch(e){}}
-setInterval(poll,1000);poll();
+setInterval(poll,1000);poll();planText();
 if($('ssid')&&firstTab==='settings')scan();else if($('ssid'))ssidChanged();
 </script></body></html>)";
 
@@ -665,10 +681,27 @@ static void sendSchedule(char *buf, size_t len) {
         strftime(when, sizeof(when), "%a %e %b, %H:%M", &local);
         if (s.seconds % 60 == 0) snprintf(length, sizeof(length), "%lu min", (unsigned long)(s.seconds / 60));
         else snprintf(length, sizeof(length), "%lu:%02lu", (unsigned long)(s.seconds / 60), (unsigned long)(s.seconds % 60));
-        snprintf(buf, len, "<tr><td><b>%s</b>%s<br><small>%s%s</small></td>"
+        char title[40], rest[96] = "";
+        strlcpy(title, when, sizeof(title));
+        if (s.repeat == REPEAT_DAILY) {
+            strlcpy(title, "Every day", sizeof(title));
+            strftime(rest, sizeof(rest), ", at %H:%M, next %a %e %b", &local);
+        } else if (s.repeat == REPEAT_INTERVAL) {
+            // "Every 15 min" and under it "1 min, next 12:15, 96 left, until Sat 19 Dec, 12:00"
+            if (s.everyMinutes == 60) strlcpy(title, "Every hour", sizeof(title));
+            else if (s.everyMinutes > 60 && s.everyMinutes % 60 == 0) snprintf(title, sizeof(title), "Every %d hours", s.everyMinutes / 60);
+            else snprintf(title, sizeof(title), "Every %d min", s.everyMinutes);
+            time_t last = (time_t)scheduleLastStart(s);
+            tm lastLocal;
+            localtime_r(&last, &lastLocal);
+            char next[8], until[40];
+            strftime(next, sizeof(next), "%H:%M", &local);
+            strftime(until, sizeof(until), "%a %e %b, %H:%M", &lastLocal);
+            snprintf(rest, sizeof(rest), ", next %s, %d left, until %s", next, s.left, until);
+        }
+        snprintf(buf, len, "<tr><td><b>%s</b><br><small>%s%s</small></td>"
                            "<td class=c><button class=ic title=Remove onclick=unschedule(%lld)>%s</button></td></tr>",
-                 s.daily ? "Every day" : when, s.daily ? "" : "", length, s.daily ? (strftime(when, sizeof(when), ", at %H:%M, next %a %e %b", &local), when) : "",
-                 (long long)s.start, TRASH_SVG);
+                 title, length, rest, (long long)s.start, TRASH_SVG);
         server.sendContent(buf);
     }
     if (n == 0) server.sendContent("<tr><td>None yet.</td></tr>");
@@ -681,12 +714,21 @@ static void sendSchedule(char *buf, size_t len) {
         strftime(today, sizeof(today), "%Y-%m-%d", &local);
         strftime(nextMinute, sizeof(nextMinute), "%H:%M", &local);
     }
-    snprintf(buf, len, "</table>" "</div><div class=\"cell c4\">" "<div class=row><input type=date id=date value=\"%s\">"
-                       "<input id=time size=5 placeholder=HH:MM value=\"%s\" inputmode=numeric><label>for <select id=len>",
+    snprintf(buf, len, "</table>" "</div><div class=\"cell c4\">" "<div class=row><input type=date id=date value=\"%s\" oninput=planText()>"
+                       "<input id=time size=5 placeholder=HH:MM value=\"%s\" inputmode=numeric oninput=planText()><label>for <select id=len onchange=planText()>",
              today, nextMinute);
     server.sendContent(buf);
     sendLengthOptions(buf, len, longest, 60);
-    server.sendContent("</select></label><label><input type=checkbox id=daily> every day</label><button onclick=addSchedule()>Add</button></div>"
+    // Once, every day, or at intervals: a short recording again and again, for
+    // as long as the second list says (the choices of the editor on the device)
+    server.sendContent("</select></label><label><select id=rep onchange=repChanged()><option value=0>once<option value=day>every day"
+                       "<option value=15>every 15 min<option value=30>every 30 min<option value=60>every hour<option value=120>every 2 hours</select></label>"
+                       "<label id=spanl hidden>for <select id=span onchange=planText()><option value=60>1 h<option value=180>3 h<option value=360>6 h<option value=720>12 h"
+                       "<option value=1440 selected>24 h<option value=2880>2 days<option value=4320>3 days<option value=10080>7 days</select></label>"
+                       "<button onclick=addSchedule()>Add</button></div>"
+                       "<p id=plan style=\"margin:0;padding:14px 20px 12px\"></p>"
+                       "<p class=note>At intervals, Zvukopis makes a short recording again and again, for example one minute every 15 minutes for 24 hours. "
+                       "The date and the time are those of the first one.</p>"
                        "</div></section>");
 }
 
@@ -881,8 +923,8 @@ static void handleIndex() {
                        "<div class=stat><small>Firmware</small><b>" FIRMWARE_VERSION "</b></div></div>"
                        "<div class=tabs><button id=tab-live onclick=\"showTab('live')\">Recording</button>"
                        "<button id=tab-settings onclick=\"showTab('settings')\">Settings</button></div>"
-                       "<script>const firstTab='%s',LIST=%lu,NOTICE=%d</script><div id=live class=tab>",
-             clock, batteryText, firstTime ? "settings" : "live", (unsigned long)list, notice);
+                       "<script>const firstTab='%s',LIST=%lu,NOTICE=%d,MOST=%d</script><div id=live class=tab>",
+             clock, batteryText, firstTime ? "settings" : "live", (unsigned long)list, notice, MAX_MOMENTS);
     server.sendContent(buf);
     // Live: recording and the moments
     sendRecord(buf, len);
@@ -927,12 +969,33 @@ static void handleScheduleAdd() {
     local.tm_isdst = -1; // the zone's rule decides
     s.start = mktime(&local);
     s.seconds = server.arg("seconds").toInt();
-    s.daily = server.arg("daily") == "1";
+    s.repeat = server.arg("daily") == "1" ? REPEAT_DAILY : REPEAT_ONCE;
     if (s.seconds < 1 || s.seconds > 24 * 3600 || s.start < 1700000000) {
         server.send(400, "text/plain", "Choose a time and a length between 1 s and 24 h");
         return;
     }
-    if (!s.daily && s.start + s.seconds <= time(nullptr)) {
+    int every = server.arg("every").toInt(), span = server.arg("span").toInt(); // minutes, both
+    if (every > 0) {
+        if (every > 240 || span < 1 || span > 31 * 24 * 60) {
+            server.send(400, "text/plain", "Choose an interval of up to 4 hours, for up to 31 days");
+            return;
+        }
+        if (s.seconds >= (uint32_t)every * 60) {
+            server.send(400, "text/plain", "The length has to be shorter than the interval");
+            return;
+        }
+        int times = max(1, span / every);
+        if (times > MAX_MOMENTS) {
+            char text[64];
+            snprintf(text, sizeof(text), "That would be more than %d recordings", MAX_MOMENTS);
+            server.send(400, "text/plain", text);
+            return;
+        }
+        s.repeat = REPEAT_INTERVAL;
+        s.everyMinutes = every;
+        s.left = times;
+    }
+    if (s.repeat != REPEAT_DAILY && s.start + s.seconds <= time(nullptr)) {
         server.send(400, "text/plain", "That time has already passed (by the device clock)");
         return;
     }

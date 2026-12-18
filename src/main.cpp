@@ -359,6 +359,10 @@ static bool quickPressHeld() {
 }
 
 static Wake sleepUntilWake() {
+    // The sleep screen says what the cable does. It is checked here, before every
+    // stretch of sleep: the cable may have gone in or out while the screen was
+    // being drawn, or just before, and on battery nothing would look again.
+    uiSleepPowerChanged();
     if (usbPowered()) {
         while (Serial.available()) Serial.read();
         for (;;) {
@@ -369,6 +373,16 @@ static Wake sleepUntilWake() {
                 int c = Serial.read();
                 if (c == 'p') return WAKE_KEY;
                 if (c == 's') uiRequestScreenshot(); // of the sleep screen
+#ifdef SERIAL_TEST_COMMANDS
+                if (c == 'y') { // the battery, five points lower
+                    uiTestBattery();
+                    uiSleepBattery(-2);
+                }
+                if (c == 'x') { // the sleep screen's next word on the cable
+                    uiTestCharge();
+                    uiSleepPowerChanged();
+                }
+#endif
                 if (c == 'q') fakeClickUntil = millis() + 1500; // a hold: quick record
                 if (c == 'Q') fakeClickUntil = millis() + 300;  // a tap: dropped
             }
@@ -415,6 +429,7 @@ static Wake sleepUntilWake() {
         sleepAwakeMs += (millis() - start) - sleptMs - (sleepAwakeNoted);
         sleepAwakeNoted = (millis() - start) - sleptMs;
         sleepEndPercent = batteryGaugePercent();
+        uiSleepBattery(sleepEndPercent); // the sleep screen's figure follows, a few times in a battery's charge
         {
             float c = boardTemperature();
             sleepEndTenthsC = isnan(c) ? -9999 : (int32_t)lroundf(c * 10);
@@ -544,7 +559,10 @@ static void goToSleep() {
             break;
         }
         if (wake == WAKE_SCHEDULE && recordWhileAsleep()) break;
-        if (wake == WAKE_POWER_SOURCE) Serial.printf("[sleep] now on %s\n", usbPowered() ? "USB" : "battery");
+        if (wake == WAKE_POWER_SOURCE) {
+            Serial.printf("[sleep] now on %s\n", usbPowered() ? "USB" : "battery");
+            uiSleepPowerChanged(); // the sleep screen says so, before the chip sleeps on
+        }
     }
 
     if (quickRecord) {
@@ -724,6 +742,16 @@ void loop() {
         case 'a': dumpNewestMoment(); break;
         case 'k': printFilePeak(Serial.parseInt()); break; // k0 the newest, k1 the one before
 #if defined(SLEEP_EXPERIMENT) || defined(SERIAL_TEST_COMMANDS)
+        case 'E': { // test builds only: five seconds every minute, three times, from fifteen seconds on
+            Schedule s = {};
+            s.start = time(nullptr) + 15;
+            s.seconds = 5;
+            s.repeat = REPEAT_INTERVAL;
+            s.everyMinutes = 1;
+            s.left = 3;
+            Serial.printf("[serial] interval recordings %s\n", scheduleAdd(s) ? "added" : "refused");
+            break;
+        }
         case 'e': { // test builds only. e<number>: deletes the moment with that number, as its menu would
             int number = Serial.parseInt();
             Serial.printf("[serial] deleting Moment %d\n", number);
