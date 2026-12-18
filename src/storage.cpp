@@ -32,9 +32,15 @@ static const uint32_t CHUNK_TIMELAPSE = 0x40000;  // the merged recordings of a 
 // (Moment.series). An ultrasonic moment or a timelapse is never one of those,
 // and has its own number there (Moment.count)
 static const int CHUNK_SERIES_SHIFT = 19;
+// ... and bits 2 to 15, which no firmware has read as part of the version:
+// the number in the name of any other moment (Moment.count)
+static const int CHUNK_COUNT_SHIFT = 2;
+static const uint32_t CHUNK_COUNT_MASK = 0x3FFF;
 static uint32_t chunkFlags(const Moment &moment) {
+    bool own = moment.ultrasonic || moment.timelapse;
     return (moment.normalized ? CHUNK_NORMALIZED : 0) | (moment.ultrasonic ? CHUNK_ULTRASONIC : 0) | (moment.timelapse ? CHUNK_TIMELAPSE : 0) |
-           ((uint32_t)((moment.ultrasonic || moment.timelapse ? moment.count : moment.series) & 0x1FFF) << CHUNK_SERIES_SHIFT);
+           ((uint32_t)((own ? moment.count : moment.series) & 0x1FFF) << CHUNK_SERIES_SHIFT) |
+           (own ? 0 : (moment.count & CHUNK_COUNT_MASK) << CHUNK_COUNT_SHIFT);
 }
 
 static bool mounted = false;
@@ -566,7 +572,7 @@ static HeaderKind readMomentHeader(File &f, Moment &moment) {
             moment.ultrasonic = (extra.version & CHUNK_ULTRASONIC) != 0;
             moment.timelapse = (extra.version & CHUNK_TIMELAPSE) != 0;
             moment.series = moment.ultrasonic || moment.timelapse ? 0 : extra.version >> CHUNK_SERIES_SHIFT;
-            moment.count = moment.ultrasonic || moment.timelapse ? extra.version >> CHUNK_SERIES_SHIFT : 0;
+            moment.count = moment.ultrasonic || moment.timelapse ? extra.version >> CHUNK_SERIES_SHIFT : (extra.version >> CHUNK_COUNT_SHIFT) & CHUNK_COUNT_MASK;
             moment.recordedAt = extra.recordedAt;
             moment.gain = extra.gain;
             memcpy(moment.waveform, extra.waveform, WAVEFORM_BINS);

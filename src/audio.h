@@ -52,8 +52,9 @@ struct Moment {
     uint8_t ultrasonic;              // recorded in the ultrasound mode: what was heard there, not the microphone's own sound
     uint8_t timelapse;               // the recordings of a timelapse, merged ("Timelapse N")
     uint16_t series;                 // one recording of a timelapse still to be merged: its series (scheduleSeries), else 0
-    uint16_t count;                  // an ultrasonic moment or a timelapse: its number among its own kind, 1 to 8191, which its name
-                                     // carries. 0: named by `number` (the other moments, and those of older firmware)
+    uint16_t count;                  // the number its name carries: its place among its own kind (the moments, the ultrasonic
+                                     // moments, the timelapses, or the recordings of its series), so that each kind counts on
+                                     // its own without gaps. 0: named by `number` (files of older firmware)
 };
 
 enum AudioState {
@@ -210,5 +211,5 @@ bool audioUsingSdCard();
 // Moments are ordered newest first. momentListVersion() changes whenever the list does.
 int momentCount();
 bool momentGet(int index, Moment &out);
-void momentName(const Moment &moment, char *buf, size_t len); // "Moment 12" or "Ultrasonic moment 12"
+void momentName(const Moment &moment, char *buf, size_t len); // "Moment 12", "Ultrasonic moment 3", "Timelapse 2", "Timelapse part 5"
 uint32_t momentListVersion();

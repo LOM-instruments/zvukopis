@@ -329,16 +329,28 @@ static bool freshStart = false;  // a recording was set up since the audio task 
 // buffers and, with a card, the file and the task that writes it. Making the
 // file takes the card tens of milliseconds, longer for the first of a day;
 // done between two chunks of the recording, that much sound went missing.
-// The number the next ultrasonic moment or timelapse takes: one more than
-// the highest of its kind.
-static uint16_t nextCount(bool timelapse) {
+// The number the next moment's name carries: one more than the highest of
+// its kind. The kinds count apart: the ultrasonic moments, the timelapses,
+// the recordings of one series that wait to be merged, and all the others.
+// A moment of older firmware counts with the number it is named by.
+enum MomentKind { KIND_MOMENT, KIND_ULTRASONIC, KIND_TIMELAPSE, KIND_PART };
+static MomentKind kindOf(const Moment &m) { return m.timelapse ? KIND_TIMELAPSE : m.ultrasonic ? KIND_ULTRASONIC : m.series ? KIND_PART : KIND_MOMENT; }
+static uint16_t nextCount(MomentKind kind, uint16_t series = 0) {
     int highest = 0;
     for (int i = 0; i < momentTotal; i++) {
         const Moment &m = moments[i];
-        if (timelapse ? !m.timelapse : !m.ultrasonic || m.timelapse) continue;
-        highest = max(highest, (int)m.count);
+        if (kindOf(m) != kind || (kind == KIND_PART && m.series != series)) continue;
+        highest = max(highest, m.count || kind != KIND_MOMENT ? (int)m.count : m.number);
     }
-    return (uint16_t)min(highest + 1, 8191);
+    int most = kind == KIND_MOMENT || kind == KIND_PART ? 16383 : 8191; // what the file has room for
+    return highest < most ? highest + 1 : 0;                           // past that, named by `number` again
+}
+
+// For the log: the name, and the caller adds the number the firmware knows it by
+static const char *savedName(const Moment &moment) {
+    static char name[32];
+    momentName(moment, name, sizeof(name));
+    return name;
 }
 
 static uint16_t recordSeries = 0; // the recording asked for is one of a timelapse (audio.h)
@@ -380,7 +392,7 @@ static bool prepareRecording(uint32_t seconds) {
     streamMoment.micGainAuto = recordingAutoGain();
     streamMoment.ultrasonic = detectorRecording;
     streamMoment.series = detectorRecording ? 0 : recordSeries;
-    streamMoment.count = detectorRecording ? nextCount(false) : 0;
+    streamMoment.count = nextCount(kindOf(streamMoment), streamMoment.series);
     if (clockValid()) {
         timeval tv;
         gettimeofday(&tv, nullptr);
@@ -636,8 +648,8 @@ static void finishRecording() {
             listVersion++;
             xSemaphoreGive(momentLock);
             state = AUDIO_IDLE;
-            Serial.printf("Saved Moment %d to SD card as %s/%s in %lu ms: %.2f s, playback gain %.1fx, mic gain %d dB%s, %u KB RAM free\n",
-                          moment.number, moment.folder, moment.fileName, millis() - start, (float)moment.length / SAMPLE_RATE,
+            Serial.printf("Saved %s (%d) to SD card as %s/%s in %lu ms: %.2f s, playback gain %.1fx, mic gain %d dB%s, %u KB RAM free\n",
+                          savedName(moment), moment.number, moment.folder, moment.fileName, millis() - start, (float)moment.length / SAMPLE_RATE,
                           moment.gain, gainNow, recordingAutoGain() ? (agcChanges ? " (auto, adjusted)" : " (auto)") : "",
                           (unsigned)(heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024));
             if (cardFailed) {
@@ -669,7 +681,7 @@ static void finishRecording() {
     moment.micGainDb = gainNow;
     moment.micGainAuto = recordingAutoGain();
     moment.ultrasonic = detectorRecording;
-    moment.count = detectorRecording ? nextCount(false) : 0;
+    moment.count = nextCount(kindOf(moment));
     if (autoNormalize) { // still in memory: scaled before it is saved anywhere
         int peak = 0;
         for (size_t i = 0; i < length; i++) peak = max(peak, abs((int)scratch[i]));
@@ -705,8 +717,8 @@ static void finishRecording() {
     // now, when the list comes back and it can be read
     if (!onCard && notice == AUDIO_NOTICE_NO_CARD) setNotice(AUDIO_NOTICE_NO_CARD);
     state = AUDIO_IDLE;
-    Serial.printf("Saved Moment %d %s%s%s%s in %lu ms: %.2f s, playback gain %.1fx, mic gain %d dB%s\n",
-                  moment.number, onCard ? "to SD card as " : "in memory", onCard ? moment.folder : "", onCard ? "/" : "",
+    Serial.printf("Saved %s (%d) %s%s%s%s in %lu ms: %.2f s, playback gain %.1fx, mic gain %d dB%s\n",
+                  savedName(moment), moment.number, onCard ? "to SD card as " : "in memory", onCard ? moment.folder : "", onCard ? "/" : "",
                   moment.fileName, millis() - start,
                   (float)length / SAMPLE_RATE, moment.gain, gainNow,
                   recordingAutoGain() ? (agcChanges ? " (auto, adjusted)" : " (auto)") : "");
@@ -813,6 +825,8 @@ static void deleteMoment(int index) {
     if (index < 0 || index >= momentTotal) return;
     if (playingIndex == index) stopPlayback();
     int number = moments[index].number;
+    char name[32];
+    momentName(moments[index], name, sizeof(name));
     if (moments[index].samples) {
         free(moments[index].samples);
     } else if (!storageDeleteMoment(moments[index])) {
@@ -830,7 +844,7 @@ static void deleteMoment(int index) {
     if (readerMoment > index) readerMoment--; // the reader has its own copy of the moment; only the index moves
     listVersion++;
     xSemaphoreGive(momentLock);
-    Serial.printf("Deleted Moment %d\n", number);
+    Serial.printf("Deleted %s (%d)\n", name, number);
 }
 
 static void tagMoment(int index, int tag) {
@@ -1253,7 +1267,7 @@ static void mergeSeries(uint16_t series) {
     merged.micGainDb = pieces[0].micGainDb;
     merged.micGainAuto = pieces[0].micGainAuto;
     merged.timelapse = 1;
-    merged.count = nextCount(true);
+    merged.count = nextCount(KIND_TIMELAPSE);
     bool ok = storageMergeMoments(pieces, n, labels, merged, [] { vTaskDelay(1); });
     if (ok) {
         nextMomentNumber = merged.number + 1;
@@ -2041,7 +2055,7 @@ bool audioUsingSdCard() { return storageAvailable(); }
 int momentCount() { return momentTotal; }
 
 void momentName(const Moment &moment, char *buf, size_t len) {
-    snprintf(buf, len, moment.timelapse ? "Timelapse %d" : moment.ultrasonic ? "Ultrasonic moment %d" : "Moment %d",
+    snprintf(buf, len, moment.timelapse ? "Timelapse %d" : moment.ultrasonic ? "Ultrasonic moment %d" : moment.series ? "Timelapse part %d" : "Moment %d",
              moment.count ? (int)moment.count : moment.number);
 }
 
