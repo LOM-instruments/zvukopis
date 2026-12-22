@@ -21,13 +21,18 @@ static const size_t WAV_HEADER_BYTES = 12 + (8 + 16) + (8 + 602) + (8 + 100) + 8
 
 bool storageInit(); // mounts the card; false when there is none or it can't be read
 bool storageAvailable();
-// Anonymous mode: files written while it is on carry no description, no name
-// of the recorder, and no date or time in the part other programs read (the
-// "bext" chunk is left empty). What Zvukopis itself needs to list a moment
-// stays: its own chunk, and the date in the name of the file and its folder.
+// Anonymous mode: a recording started while it is on (Moment.anonymous) is a
+// plain WAV file, a 44-byte header and the samples: no description, no name
+// of the recorder, no time, and no chunk of Zvukopis's own. It goes to the
+// folder "anonymous" as 0001.wav, 0002.wav..., and the card's file table
+// gets 1980-01-01 for it and for that folder instead of the clock's time.
+// The list shows such files as "Anonymous moment N", N from the file's name;
+// their waveform and playback gain are worked out each time the card is read.
 // Off unless turned on (Advanced settings); kept in NVS as "anon".
 void storageSetAnonymous(bool on);
 bool storageAnonymous();
+// How long the header of this moment's file is
+size_t storageHeaderBytes(const Moment &moment);
 // Nothing tells the firmware that a card went out or in, and the card driver
 // never starts a card a second time: this asks the card, and mounts it afresh
 // when it has stopped answering or when there was none. True when a card got

@@ -588,7 +588,7 @@ static void sendMoments(char *buf, size_t len) {
     uint64_t bytes = 0;
     for (int i = 0; i < count; i++) {
         Moment moment;
-        if (momentGet(i, moment)) bytes += WAV_HEADER_BYTES + moment.length * sizeof(int16_t);
+        if (momentGet(i, moment)) bytes += storageHeaderBytes(moment) + moment.length * sizeof(int16_t);
     }
     if (count) snprintf(buf, len, "<audio id=player></audio><section class=band><div class=\"cell c3\"><h2>Moments (%d)</h2>", count);
     else snprintf(buf, len, "<audio id=player></audio><section class=band><div class=\"cell c3\"><h2>Moments</h2>");
@@ -1567,7 +1567,7 @@ static void handleBackup() {
         e.number = moment.number;
         e.nameLen = strlen(name);
         if (moment.samples) {
-            e.size = WAV_HEADER_BYTES + moment.length * sizeof(int16_t);
+            e.size = storageHeaderBytes(moment) + moment.length * sizeof(int16_t);
         } else {
             File f = storageOpenMoment(moment);
             e.size = f ? f.size() : 0;

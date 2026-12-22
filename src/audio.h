@@ -51,6 +51,8 @@ struct Moment {
     uint8_t normalized;              // its sound has been normalized: asked again, nothing is done to it
     uint8_t ultrasonic;              // recorded in the ultrasound mode: what was heard there, not the microphone's own sound
     uint8_t timelapse;               // the recordings of a timelapse, merged ("Timelapse N")
+    uint8_t anonymous;               // recorded in anonymous mode: a plain WAV file that says nothing (storage.h). No time,
+                                     // tag or kind is kept; `number` is given anew each time the card is read
     uint16_t series;                 // one recording of a timelapse still to be merged: its series (scheduleSeries), else 0
     uint16_t count;                  // the number its name carries: its place among its own kind (the moments, the ultrasonic
                                      // moments, the timelapses, or the recordings of its series), so that each kind counts on

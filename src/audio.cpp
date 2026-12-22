@@ -333,8 +333,8 @@ static bool freshStart = false;  // a recording was set up since the audio task 
 // its kind. The kinds count apart: the ultrasonic moments, the timelapses,
 // the recordings of one series that wait to be merged, and all the others.
 // A moment of older firmware counts with the number it is named by.
-enum MomentKind { KIND_MOMENT, KIND_ULTRASONIC, KIND_TIMELAPSE, KIND_PART };
-static MomentKind kindOf(const Moment &m) { return m.timelapse ? KIND_TIMELAPSE : m.ultrasonic ? KIND_ULTRASONIC : m.series ? KIND_PART : KIND_MOMENT; }
+enum MomentKind { KIND_MOMENT, KIND_ULTRASONIC, KIND_TIMELAPSE, KIND_PART, KIND_ANONYMOUS };
+static MomentKind kindOf(const Moment &m) { return m.anonymous ? KIND_ANONYMOUS : m.timelapse ? KIND_TIMELAPSE : m.ultrasonic ? KIND_ULTRASONIC : m.series ? KIND_PART : KIND_MOMENT; }
 static uint16_t nextCount(MomentKind kind, uint16_t series = 0) {
     int highest = 0;
     for (int i = 0; i < momentTotal; i++) {
@@ -342,7 +342,7 @@ static uint16_t nextCount(MomentKind kind, uint16_t series = 0) {
         if (kindOf(m) != kind || (kind == KIND_PART && m.series != series)) continue;
         highest = max(highest, m.count || kind != KIND_MOMENT ? (int)m.count : m.number);
     }
-    int most = kind == KIND_MOMENT || kind == KIND_PART ? 16383 : 8191; // what the file has room for
+    int most = kind == KIND_MOMENT || kind == KIND_PART || kind == KIND_ANONYMOUS ? 16383 : 8191; // what the file has room for
     return highest < most ? highest + 1 : 0;                           // past that, named by `number` again
 }
 
@@ -392,8 +392,12 @@ static bool prepareRecording(uint32_t seconds) {
     streamMoment.micGainAuto = recordingAutoGain();
     streamMoment.ultrasonic = detectorRecording;
     streamMoment.series = detectorRecording ? 0 : recordSeries;
+    // Anonymous mode: a plain file, which keeps neither its time nor its kind, so it has none here either.
+    // The recordings of a timelapse are then left as they are: nothing says which belong together
+    streamMoment.anonymous = storageAnonymous();
+    if (streamMoment.anonymous) streamMoment.ultrasonic = streamMoment.series = 0;
     streamMoment.count = nextCount(kindOf(streamMoment), streamMoment.series);
-    if (clockValid()) {
+    if (clockValid() && !streamMoment.anonymous) {
         timeval tv;
         gettimeofday(&tv, nullptr);
         streamMoment.recordedAt = tv.tv_sec;
@@ -681,6 +685,10 @@ static void finishRecording() {
     moment.micGainDb = gainNow;
     moment.micGainAuto = recordingAutoGain();
     moment.ultrasonic = detectorRecording;
+    if (storageAnonymous()) {
+        moment.anonymous = 1;
+        moment.recordedAt = moment.startMs = moment.ultrasonic = 0;
+    }
     moment.count = nextCount(kindOf(moment));
     if (autoNormalize) { // still in memory: scaled before it is saved anywhere
         int peak = 0;
@@ -849,6 +857,7 @@ static void deleteMoment(int index) {
 
 static void tagMoment(int index, int tag) {
     if (index < 0 || index >= momentTotal || tag < 0 || tag > CATEGORY_MAX) return;
+    if (moments[index].anonymous) return; // a tag would have to go into the file or its name
     xSemaphoreTake(momentLock, portMAX_DELAY);
     moments[index].tag = tag;
     listVersion++;
@@ -1250,7 +1259,7 @@ static void mergeSeries(uint16_t series) {
     };
     bool oneDay = day(pieces[0].recordedAt) == day(pieces[n - 1].recordedAt);
     for (int i = 0; i < n; i++) {
-        if (!pieces[i].recordedAt || storageAnonymous()) { // anonymous mode: the markers are numbered, without the times
+        if (!pieces[i].recordedAt) {
             snprintf(labels[i], 16, "%d", i + 1);
             continue;
         }
@@ -2055,7 +2064,7 @@ bool audioUsingSdCard() { return storageAvailable(); }
 int momentCount() { return momentTotal; }
 
 void momentName(const Moment &moment, char *buf, size_t len) {
-    snprintf(buf, len, moment.timelapse ? "Timelapse %d" : moment.ultrasonic ? "Ultrasonic moment %d" : moment.series ? "Timelapse part %d" : "Moment %d",
+    snprintf(buf, len, moment.anonymous ? "Anonymous moment %d" : moment.timelapse ? "Timelapse %d" : moment.ultrasonic ? "Ultrasonic moment %d" : moment.series ? "Timelapse part %d" : "Moment %d",
              moment.count ? (int)moment.count : moment.number);
 }
 

@@ -3,6 +3,7 @@
 #include "config.h"
 
 #include <Arduino.h>
+#include <atomic>
 #include <Preferences.h>
 #include <SD_MMC.h>
 #include <driver/sdmmc_host.h>
@@ -23,6 +24,8 @@ static const int SD_D3_PIN = 18;
 
 static const char *MOUNT_POINT = "/sdcard";
 static const char *MOMENT_DIR = "/moments";
+static const char *ANONYMOUS_DIR = "anonymous"; // in it: the plain files of anonymous mode
+static const size_t PLAIN_HEADER_BYTES = 12 + (8 + 16) + 8;
 static const uint32_t MOMENT_CHUNK_VERSION = 2;
 // A flag in the chunk's version field, which nothing reads as a number: the
 // chunk has no byte left, and the header's size is fixed
@@ -96,6 +99,22 @@ static sdmmc_card_t *openRawCard(bool quiet = false);
 static bool streamReady();
 static void renameToMatch(Moment &moment);
 
+// The card's file table keeps, for every file and folder, when it was made
+// and when it was last written. While a file of anonymous mode is being made
+// or changed it gets 1980-01-01 instead, the first date the table can hold.
+// The linker sends the file system's question for the time here (--wrap in
+// platformio.ini).
+static std::atomic<int> unstamped{0};
+struct Unstamped {
+    bool on;
+    explicit Unstamped(bool on) : on(on) { if (on) unstamped++; }
+    ~Unstamped() { if (on) unstamped--; }
+};
+extern "C" uint32_t __real_get_fattime(void);
+extern "C" uint32_t __wrap_get_fattime(void) { return unstamped > 0 ? (1u << 21) | (1u << 16) : __real_get_fattime(); }
+
+size_t storageHeaderBytes(const Moment &moment) { return moment.anonymous ? PLAIN_HEADER_BYTES : WAV_HEADER_BYTES; }
+
 static void folderPath(char *buf, size_t len, const Moment &moment) {
     if (moment.folder[0]) snprintf(buf, len, "%s/%s", MOMENT_DIR, moment.folder);
     else snprintf(buf, len, "%s", MOMENT_DIR); // files from before the day folders
@@ -130,6 +149,10 @@ static void tagSuffix(const Moment &moment, char *buf, size_t len) {
 }
 
 void storageMomentFileName(const Moment &moment, char *buf, size_t len) {
+    if (moment.anonymous) {
+        snprintf(buf, len, "%04d.wav", moment.count ? (int)moment.count : moment.number);
+        return;
+    }
     char base[24], suffix[CATEGORY_NAME_LEN + 2];
     if (moment.recordedAt) {
         tm local;
@@ -144,6 +167,19 @@ void storageMomentFileName(const Moment &moment, char *buf, size_t len) {
 
 // The day's folder and a file name from the time and tag, made unique if taken
 static void chooseFileName(Moment &moment) {
+    if (moment.anonymous) { // the next free number in the folder of its own
+        strlcpy(moment.folder, ANONYMOUS_DIR, sizeof(moment.folder));
+        char folder[32], path[96];
+        folderPath(folder, sizeof(folder), moment);
+        if (!SD_MMC.exists(folder)) SD_MMC.mkdir(folder);
+        for (int tries = 0; tries < 10000; tries++) {
+            storageMomentFileName(moment, moment.fileName, sizeof(moment.fileName));
+            momentPath(path, sizeof(path), moment);
+            if (!SD_MMC.exists(path)) break;
+            moment.count++; // a file the list doesn't hold has that name
+        }
+        return;
+    }
     if (moment.recordedAt) {
         tm local;
         localtime_r(&moment.recordedAt, &local);
@@ -264,7 +300,7 @@ static uint8_t *putChunkHeader(uint8_t *p, const char *id, uint32_t size) {
 size_t storageWavHeader(const Moment &moment, uint8_t *buf) {
     uint32_t dataSize = moment.length * sizeof(int16_t);
     uint8_t *p = buf;
-    p = putChunkHeader(p, "RIFF", WAV_HEADER_BYTES - 8 + dataSize);
+    p = putChunkHeader(p, "RIFF", storageHeaderBytes(moment) - 8 + dataSize);
     memcpy(p, "WAVE", 4);
     p += 4;
 
@@ -272,23 +308,23 @@ size_t storageWavHeader(const Moment &moment, uint8_t *buf) {
     p = putChunkHeader(p, "fmt ", sizeof(fmt));
     memcpy(p, &fmt, sizeof(fmt));
     p += sizeof(fmt);
+    if (moment.anonymous) { // the format and the samples, nothing else
+        p = putChunkHeader(p, "data", dataSize);
+        return p - buf;
+    }
 
     BextChunk bext = {};
     char name[32];
     momentName(moment, name, sizeof(name));
-    bool described = !storageAnonymous(); // otherwise the chunk is there, for the header's fixed size, and says nothing
-    if (!described) {
-    } else if (moment.micGainDb) {
+    if (moment.micGainDb) {
         snprintf(bext.description, sizeof(bext.description), "Zvukopis %s; mic gain %d dB%s; %d Hz 16-bit", name,
                  moment.micGainDb, moment.micGainAuto ? " (auto)" : "", SAMPLE_RATE);
     } else { // a recording found again without its header: what gain it was made with is not known
         snprintf(bext.description, sizeof(bext.description), "Zvukopis %s; %d Hz 16-bit", name, SAMPLE_RATE);
     }
-    if (described) {
-        strncpy(bext.originator, "Zvukopis", sizeof(bext.originator));
-        snprintf(bext.originatorReference, sizeof(bext.originatorReference), "zvukopis-%04d", moment.number);
-    }
-    if (described && moment.recordedAt) {
+    strncpy(bext.originator, "Zvukopis", sizeof(bext.originator));
+    snprintf(bext.originatorReference, sizeof(bext.originatorReference), "zvukopis-%04d", moment.number);
+    if (moment.recordedAt) {
         tm local;
         localtime_r(&moment.recordedAt, &local);
         char date[11], time[9];
@@ -321,6 +357,7 @@ size_t storageWavHeader(const Moment &moment, uint8_t *buf) {
 
 bool storageSaveMoment(Moment &moment, const int16_t *samples) {
     if (!mounted) return false;
+    Unstamped plain(moment.anonymous);
     chooseFileName(moment);
     char path[96];
     momentPath(path, sizeof(path), moment);
@@ -359,7 +396,8 @@ static const size_t WRITE_SAMPLES = 8192; // 16 KB per write (85 ms at 96 kHz): 
 // through a copy. After the 762-byte header every block would miss both. So
 // the first block is shorter by the header: it brings the file to 16 KB, and
 // each later one starts at a multiple of that, straight from the write buffer.
-static const size_t FIRST_WRITE_SAMPLES = WRITE_SAMPLES - WAV_HEADER_BYTES / sizeof(int16_t);
+static size_t streamHeaderBytes = WAV_HEADER_BYTES; // of the file being recorded: 44 in anonymous mode
+static bool streamUnstamped = false;                // ... and the card's file table gets no time for it
 // A file's length and its place on the card reach the card only with a sync.
 // This often, so that a power cut costs the last seconds and no more.
 static const size_t SYNC_SAMPLES = 5 * SAMPLE_RATE;
@@ -388,7 +426,7 @@ static void writerLoop(void *) {
         bool finishing = !streaming;
         while (streamOpen && !streamFailed) {
             bool first = streamWritten == 0;
-            size_t block = first ? FIRST_WRITE_SAMPLES : WRITE_SAMPLES;
+            size_t block = first ? WRITE_SAMPLES - streamHeaderBytes / sizeof(int16_t) : WRITE_SAMPLES;
             size_t available = ringAvailable();
             if (available == 0 || (available < block && !finishing)) break;
             size_t n = min(available, block), tail = ringTail;
@@ -445,6 +483,7 @@ static bool streamReady() {
 
 bool storageStreamBegin(Moment &moment) {
     if (!mounted || !streamReady()) return false;
+    Unstamped plain(moment.anonymous); // until this returns; from then to the end of the recording, streamUnstamped
     chooseFileName(moment);
     char path[96];
     momentPath(path, sizeof(path), moment);
@@ -454,6 +493,7 @@ bool storageStreamBegin(Moment &moment) {
         moment.fileName[0] = 0;
         return false;
     }
+    streamHeaderBytes = storageHeaderBytes(moment);
     // The header goes in at once and is synced, so that the file is a moment
     // file from its first second, whatever happens to the power. It says the
     // longest a recording can be: a file cut off is known at the next start
@@ -476,6 +516,10 @@ bool storageStreamBegin(Moment &moment) {
     ringHead = ringTail = 0;
     streamWritten = streamSynced = streamDropped = 0;
     streamFailed = drainWanted = false;
+    if (moment.anonymous) {
+        unstamped++;
+        streamUnstamped = true;
+    }
     streamOpen = true;
     streaming = true;
     return true;
@@ -509,13 +553,13 @@ bool storageStreamEnd(Moment &moment) {
         // The last, short block may still sit in the C library's buffer: a
         // card with no room left for it shows that only now, at the flush
         streamFile.flush();
-        if (streamFile.size() != WAV_HEADER_BYTES + streamWritten * sizeof(int16_t)) {
+        if (streamFile.size() != streamHeaderBytes + streamWritten * sizeof(int16_t)) {
             Serial.println("The end of the recording did not reach the SD card");
             streamFailed = true;
         }
     }
     moment.length = streamWritten;
-    moment.dataOffset = WAV_HEADER_BYTES;
+    moment.dataOffset = streamHeaderBytes;
     char path[96];
     momentPath(path, sizeof(path), moment);
     if (streamFailed) {
@@ -526,7 +570,7 @@ bool storageStreamEnd(Moment &moment) {
         streamFile.close();
         streamFile = SD_MMC.open(path, "r+");
         size_t fileSize = streamFile ? streamFile.size() : 0;
-        moment.length = fileSize > WAV_HEADER_BYTES ? (fileSize - WAV_HEADER_BYTES) / sizeof(int16_t) : 0;
+        moment.length = fileSize > streamHeaderBytes ? (fileSize - streamHeaderBytes) / sizeof(int16_t) : 0;
     }
     bool reached = streamFile, ok = reached && moment.length > 0;
     if (ok) {
@@ -539,6 +583,10 @@ bool storageStreamEnd(Moment &moment) {
     if (streamDropped) Serial.printf("The SD card fell behind: %u samples lost\n", streamDropped);
     if (ok) renameToMatch(moment); // named when the file was made; the first sample may have come in the next second
     else if (reached) storageDeleteMoment(moment); // nothing in it but the header
+    if (streamUnstamped) {
+        streamUnstamped = false;
+        unstamped--;
+    }
     updateSpace(); // from the file system: an open file's size reads as 0 until it is closed
     return ok;
 }
@@ -568,6 +616,8 @@ static bool forEachChunk(File &f, F found) {
 }
 
 // What the start of a file in the moments folder turned out to be
+static const int NUMBER_WANTED = INT32_MIN;
+
 enum HeaderKind {
     HEADER_FOREIGN,  // not a moment file
     HEADER_COMPLETE,
@@ -576,7 +626,8 @@ enum HeaderKind {
 };
 
 // Reads the header of one moment file. Accepts only what this firmware writes.
-static HeaderKind readMomentHeader(File &f, Moment &moment) {
+// `plain`: a file without Zvukopis's own chunk is taken too, as one of anonymous mode
+static HeaderKind readMomentHeader(File &f, Moment &moment, bool plain = false) {
     bool haveFormat = false, haveExtra = false, cutOff = false;
     moment = {};
     strlcpy(moment.fileName, f.name(), sizeof(moment.fileName));
@@ -611,7 +662,13 @@ static HeaderKind readMomentHeader(File &f, Moment &moment) {
         }
         return false;
     });
-    if (!haveData || !haveFormat || !haveExtra) return HEADER_FOREIGN;
+    if (!haveData || !haveFormat || (!haveExtra && !plain)) return HEADER_FOREIGN;
+    if (!haveExtra) {
+        moment.anonymous = 1;
+        moment.number = NUMBER_WANTED;        // has none of its own: given one once the highest on the card is known
+        moment.count = atoi(moment.fileName); // "0007.wav" is Anonymous moment 7
+        moment.tag = TAG_NONE;
+    }
     if (moment.length == 0) return cutOff ? HEADER_NO_SOUND : HEADER_FOREIGN;
     return cutOff ? HEADER_CUT_OFF : HEADER_COMPLETE;
 }
@@ -634,7 +691,6 @@ static bool blankHeader(File &f) {
 
 // A moment without a header has no number either: it gets one once the
 // highest number on the card is known (storageLoadMoments)
-static const int NUMBER_WANTED = INT32_MIN;
 
 // The start time in a moment file's name ("2026-10-28T10-05-15..."), 0 when it has none
 static time_t timeFromName(const char *name) {
@@ -673,13 +729,14 @@ static bool writeHeader(const char *path, const Moment &moment) {
 // One file of the moments folder into `moment`; false when it isn't a moment.
 // A recording that was cut off gets its real length on the way.
 static bool loadMoment(File &f, const char *folder, Moment &moment) {
-    HeaderKind kind = readMomentHeader(f, moment);
+    HeaderKind kind = readMomentHeader(f, moment, strcmp(folder, ANONYMOUS_DIR) == 0);
     strlcpy(moment.folder, folder, sizeof(moment.folder));
     char path[96];
     momentPath(path, sizeof(path), moment);
     if (kind == HEADER_COMPLETE) return true;
     if (kind == HEADER_CUT_OFF) {
         f.close(); // one handle on the file at a time
+        Unstamped plain(moment.anonymous);
         bool written = writeLengths(path, moment);
         Serial.printf("[storage] recovered %s: %.1f s of a recording that was cut off%s\n", path,
                       (float)moment.length / moment.sampleRate, written ? "" : " (its header couldn't be put right)");
@@ -758,13 +815,22 @@ int storageLoadMoments(Moment *out, int max) {
         if (out[i].number != NUMBER_WANTED && out[i].number > highest) highest = out[i].number;
     }
     for (int i = 0; i < count; i++) {
-        if (out[i].number != NUMBER_WANTED) continue;
+        if (out[i].number != NUMBER_WANTED || out[i].anonymous) continue;
         out[i].number = ++highest;
         char path[96];
         momentPath(path, sizeof(path), out[i]);
         bool written = writeHeader(path, out[i]);
         Serial.printf("[storage] recovered %s as Moment %d: %.1f s of a recording left without a header%s\n", path, out[i].number,
                       (float)out[i].length / out[i].sampleRate, written ? "" : " (it couldn't be given one)");
+    }
+    // The files of anonymous mode come last, in the order of their names: nothing is written into them
+    for (;;) {
+        int next = -1;
+        for (int i = 0; i < count; i++) {
+            if (out[i].number == NUMBER_WANTED && (next < 0 || out[i].count < out[next].count)) next = i;
+        }
+        if (next < 0) break;
+        out[next].number = ++highest;
     }
     Serial.printf("Loaded %d moments from SD card in %lu ms\n", count, millis() - start);
     if (unlisted) Serial.printf("The list holds %d moments: %d more files on the card are not listed\n", MAX_MOMENTS, unlisted);
@@ -832,6 +898,7 @@ static bool updateChunk(const char *path, const Moment &moment) {
 
 bool storageUpdateMoment(Moment &moment) {
     if (!mounted) return false;
+    if (moment.anonymous) return true; // its file keeps nothing of this
     char path[96];
     momentPath(path, sizeof(path), moment);
     if (!updateChunk(path, moment)) return false;
@@ -855,6 +922,7 @@ static struct {
     int from = -1, to = -1;
     char path[100], newPath[108];
     uint32_t dataOffset = 0;
+    bool plain = false; // a file of anonymous mode: no chunk to update, no time in the card's file table
     size_t length = 0, done = 0; // samples
     int peak = 0, target = 0;
     float factor = 1, maxBoost = 1;
@@ -869,6 +937,7 @@ static void normalizeClose(bool removeNew) {
     if (made && removeNew && mounted) SD_MMC.remove(normalizing.newPath);
     free(normalizing.block);
     normalizing.block = nullptr;
+    if (normalizing.active && normalizing.plain) unstamped--;
     normalizing.active = false;
     if (made) updateSpace();
 }
@@ -914,6 +983,8 @@ bool storageNormalizeBegin(const Moment &moment, int knownPeak, int targetPeak, 
         return false;
     }
     normalizing.active = true;
+    normalizing.plain = moment.anonymous;
+    if (normalizing.plain) unstamped++;
     normalizing.dataOffset = moment.dataOffset;
     normalizing.length = moment.length;
     normalizing.done = 0;
@@ -986,7 +1057,7 @@ bool storageNormalizeFinish(Moment &moment, int &peak) {
         normalizeClose(false);
         Moment marked = moment;
         marked.normalized = 1;
-        if (updateChunk(normalizing.path, marked)) moment.normalized = 1;
+        if (marked.anonymous || updateChunk(normalizing.path, marked)) moment.normalized = 1;
         return true;
     }
     // Everything the new file needs is in it before it takes the old one's
@@ -998,7 +1069,7 @@ bool storageNormalizeFinish(Moment &moment, int &peak) {
     Moment changed = moment;
     changed.normalized = 1;
     changed.gain = min(8.0f, 29000.0f / (normalizing.peak * normalizing.factor));
-    bool ok = written && updateChunk(normalizing.newPath, changed);
+    bool ok = written && (changed.anonymous || updateChunk(normalizing.newPath, changed));
     // FAT can't rename onto a file that is there. Between the two lines only
     // the new file exists, under its second name: loading the card finds it
     // and gives it the first name (recoverNormalized)
@@ -1010,6 +1081,7 @@ bool storageNormalizeFinish(Moment &moment, int &peak) {
     else if (SD_MMC.exists(normalizing.path)) SD_MMC.remove(normalizing.newPath);
     free(normalizing.block);
     normalizing.block = nullptr;
+    if (normalizing.plain) unstamped--;
     normalizing.active = false;
     updateSpace();
     return ok;

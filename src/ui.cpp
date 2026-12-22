@@ -1601,7 +1601,7 @@ static void settingsRowText(SettingsRow row, const ViewState &v, const char *&ti
         break;
     case SET_ANONYMOUS:
         title = "Anonymous mode";
-        snprintf(detail, len, v.anonymous ? "On: no date or recorder in new files" : "Off: files say when and with what");
+        snprintf(detail, len, v.anonymous ? "On: plain files, no date anywhere" : "Off: files say when and with what");
         break;
     case SET_NORMALIZE:
         title = "Normalize recordings";
@@ -2850,7 +2850,8 @@ static void drawDeleteDialog(const ViewState &v) {
     if (!momentGet(index, moment)) return;
     char title[40], name[32], detail[48], duration[12];
     momentName(moment, name, sizeof(name));
-    if (moment.ultrasonic && !moment.timelapse) name[0] = 'u'; // "Delete ultrasonic moment 3?"
+    if (moment.anonymous) name[0] = 'a';
+    else if (moment.ultrasonic && !moment.timelapse) name[0] = 'u'; // "Delete ultrasonic moment 3?"
     snprintf(title, sizeof(title), "Delete %s?", name);
     formatTime(duration, sizeof(duration), momentSeconds(moment));
     snprintf(detail, sizeof(detail), "%s  -  can't be undone", duration);
