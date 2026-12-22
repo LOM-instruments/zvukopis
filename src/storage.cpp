@@ -3,6 +3,7 @@
 #include "config.h"
 
 #include <Arduino.h>
+#include <Preferences.h>
 #include <SD_MMC.h>
 #include <driver/sdmmc_host.h>
 #include <sdmmc_cmd.h>
@@ -204,6 +205,24 @@ bool storageInit() {
 
 bool storageAvailable() { return mounted; }
 
+static volatile int8_t anonymous = -1; // not read yet
+bool storageAnonymous() {
+    if (anonymous < 0) {
+        Preferences prefs;
+        prefs.begin("zvukopis", true);
+        anonymous = prefs.getBool("anon", false);
+        prefs.end();
+    }
+    return anonymous > 0;
+}
+void storageSetAnonymous(bool on) {
+    anonymous = on;
+    Preferences prefs;
+    prefs.begin("zvukopis", false);
+    prefs.putBool("anon", on);
+    prefs.end();
+}
+
 bool storageRecheck() {
     if (cardLent) return false;
     if (mounted) {
@@ -257,15 +276,19 @@ size_t storageWavHeader(const Moment &moment, uint8_t *buf) {
     BextChunk bext = {};
     char name[32];
     momentName(moment, name, sizeof(name));
-    if (moment.micGainDb) {
+    bool described = !storageAnonymous(); // otherwise the chunk is there, for the header's fixed size, and says nothing
+    if (!described) {
+    } else if (moment.micGainDb) {
         snprintf(bext.description, sizeof(bext.description), "Zvukopis %s; mic gain %d dB%s; %d Hz 16-bit", name,
                  moment.micGainDb, moment.micGainAuto ? " (auto)" : "", SAMPLE_RATE);
     } else { // a recording found again without its header: what gain it was made with is not known
         snprintf(bext.description, sizeof(bext.description), "Zvukopis %s; %d Hz 16-bit", name, SAMPLE_RATE);
     }
-    strncpy(bext.originator, "Zvukopis", sizeof(bext.originator));
-    snprintf(bext.originatorReference, sizeof(bext.originatorReference), "zvukopis-%04d", moment.number);
-    if (moment.recordedAt) {
+    if (described) {
+        strncpy(bext.originator, "Zvukopis", sizeof(bext.originator));
+        snprintf(bext.originatorReference, sizeof(bext.originatorReference), "zvukopis-%04d", moment.number);
+    }
+    if (described && moment.recordedAt) {
         tm local;
         localtime_r(&moment.recordedAt, &local);
         char date[11], time[9];

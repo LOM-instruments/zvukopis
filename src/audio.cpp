@@ -1250,7 +1250,7 @@ static void mergeSeries(uint16_t series) {
     };
     bool oneDay = day(pieces[0].recordedAt) == day(pieces[n - 1].recordedAt);
     for (int i = 0; i < n; i++) {
-        if (!pieces[i].recordedAt) {
+        if (!pieces[i].recordedAt || storageAnonymous()) { // anonymous mode: the markers are numbered, without the times
             snprintf(labels[i], 16, "%d", i + 1);
             continue;
         }

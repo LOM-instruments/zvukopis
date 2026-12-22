@@ -21,6 +21,13 @@ static const size_t WAV_HEADER_BYTES = 12 + (8 + 16) + (8 + 602) + (8 + 100) + 8
 
 bool storageInit(); // mounts the card; false when there is none or it can't be read
 bool storageAvailable();
+// Anonymous mode: files written while it is on carry no description, no name
+// of the recorder, and no date or time in the part other programs read (the
+// "bext" chunk is left empty). What Zvukopis itself needs to list a moment
+// stays: its own chunk, and the date in the name of the file and its folder.
+// Off unless turned on (Advanced settings); kept in NVS as "anon".
+void storageSetAnonymous(bool on);
+bool storageAnonymous();
 // Nothing tells the firmware that a card went out or in, and the card driver
 // never starts a card a second time: this asks the card, and mounts it afresh
 // when it has stopped answering or when there was none. True when a card got

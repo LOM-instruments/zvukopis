@@ -7,7 +7,7 @@
 // Changed for Zvukopis (github.com/LOM-instruments/zvukopis), see NOTICE.md beside
 // this file: es8311_power_down() added on 2026-10-26, es8311_microphone_pga_set()
 // and es8311_adc_volume_set() on 2026-10-27, es8311_registers_default() on
-// 2026-11-14.
+// 2026-11-14, the clock row for 96 kHz from a 12.288 MHz MCLK on 2026-12-22.
 
 /**
  * @file

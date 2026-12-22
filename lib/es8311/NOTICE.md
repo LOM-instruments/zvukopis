@@ -18,3 +18,7 @@ Changed for Zvukopis, in `es8311.cpp` and `es8311.h`:
   power. Waveshare's factory firmware leaves the DAC muted (REG31) and five
   more registers changed, so a board flashed over it played nothing until it
   lost power. The function gives those registers their power-on values.
+- 2026-12-22: the clock row for 96 kHz from a 12.288 MHz MCLK changed to the
+  codec's double speed mode without the clock multiplier. In Espressif's row
+  (the clock doubled, single speed) the ADC's own noise above 8 kHz was some
+  18 dB higher, and a tone of the codec's near 39.3 kHz was 23 dB stronger.

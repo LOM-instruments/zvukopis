@@ -114,10 +114,10 @@ static const int ROW_DETECTOR = -3; // main list: ultrasound
 
 // Every row there is, in one order; which of them a screen shows, and in what
 // order, is in the two lists below. `selected` is a place in the list shown.
-enum SettingsRow { SET_GAIN, SET_NORMALIZE, SET_VARISPEED, SET_TILT, SET_ULTRASOUND, SET_SCHEDULE, SET_WEB, SET_HOTSPOT, SET_SYNC, SET_GUIDE, SET_CARD_READER, SET_USB_MIC, SET_FORMAT, SET_UPDATE, SET_RESET, SET_ADVANCED, SET_SLEEP_SCREEN, SET_ROWS };
+enum SettingsRow { SET_GAIN, SET_NORMALIZE, SET_VARISPEED, SET_TILT, SET_ULTRASOUND, SET_SCHEDULE, SET_WEB, SET_HOTSPOT, SET_SYNC, SET_GUIDE, SET_CARD_READER, SET_USB_MIC, SET_FORMAT, SET_UPDATE, SET_RESET, SET_ADVANCED, SET_SLEEP_SCREEN, SET_ANONYMOUS, SET_ROWS };
 static const SettingsRow MAIN_ROWS[] = {SET_GAIN, SET_SCHEDULE, SET_WEB, SET_HOTSPOT, SET_SYNC, SET_GUIDE, SET_ADVANCED, SET_CARD_READER, SET_USB_MIC, SET_FORMAT, SET_UPDATE, SET_RESET};
 // Advanced settings: what most people never need to change
-static const SettingsRow ADVANCED_ROWS[] = {SET_VARISPEED, SET_TILT, SET_ULTRASOUND, SET_NORMALIZE, SET_SLEEP_SCREEN};
+static const SettingsRow ADVANCED_ROWS[] = {SET_VARISPEED, SET_TILT, SET_ULTRASOUND, SET_NORMALIZE, SET_SLEEP_SCREEN, SET_ANONYMOUS};
 static volatile bool settingsAdvanced = false; // the Settings screen shows the advanced rows
 static int settingsCount(bool advanced) { return advanced ? sizeof(ADVANCED_ROWS) / sizeof(ADVANCED_ROWS[0]) : sizeof(MAIN_ROWS) / sizeof(MAIN_ROWS[0]); }
 static SettingsRow settingsRowAt(bool advanced, int place) {
@@ -534,6 +534,7 @@ struct ViewState {
     bool varispeedHold;
     uint8_t tilt[sizeof(TiltSettings)]; // as bytes: the whole view is compared byte by byte
     bool autoNormalize;
+    bool anonymous;
     bool menuNormalizing; // the menu's moment is being normalized, or waits for it
     int gainNow;
     uint32_t configVersion; // categories or schedule edited on the web interface
@@ -663,6 +664,7 @@ static ViewState currentView() {
         memcpy(v.tilt, &tilt, sizeof(tilt));
     }
     v.autoNormalize = audioAutoNormalize();
+    v.anonymous = storageAnonymous();
     v.menuNormalizing = overlay == OVERLAY_MENU && audioNormalizeWaiting(menuMoment);
     v.gainNow = screen == SCREEN_USB_MIC || screen == SCREEN_DETECTOR || audioState() == AUDIO_DETECTOR ? 0 : audioMicGain(); // not shown there, and a change must not refresh the panel
     v.configVersion = configVersion();
@@ -1555,7 +1557,7 @@ static void drawCalendar(const ViewState &v) {
 // The rows' icons (icons.h), in the order of SettingsRow
 static const int ROW_ICON_SIZE = IconRowGainSize;
 static const uint8_t *const ROW_ICONS[SET_ROWS] = {IconRowGain, IconRowNormalize, IconRowVarispeed, IconRowTilt, IconRowUltrasound, IconRowSchedule, IconRowWeb, IconRowHotspot, IconRowSync,
-                                                   IconRowGuide, IconRowCardReader, IconRowUsbMic, IconRowFormat, IconRowUpdate, IconRowReset, IconRowAdvanced, IconRowSleepScreen};
+                                                   IconRowGuide, IconRowCardReader, IconRowUsbMic, IconRowFormat, IconRowUpdate, IconRowReset, IconRowAdvanced, IconRowSleepScreen, IconRowAnonymous};
 
 static void settingsRowText(SettingsRow row, const ViewState &v, const char *&title, char *detail, size_t len,
                             bool &enabled) {
@@ -1596,6 +1598,10 @@ static void settingsRowText(SettingsRow row, const ViewState &v, const char *&ti
     case SET_SLEEP_SCREEN:
         title = "Sleep screen";
         snprintf(detail, len, v.sleepBare ? "Only the quote" : "With the name and the battery");
+        break;
+    case SET_ANONYMOUS:
+        title = "Anonymous mode";
+        snprintf(detail, len, v.anonymous ? "On: no date or recorder in new files" : "Off: files say when and with what");
         break;
     case SET_NORMALIZE:
         title = "Normalize recordings";
@@ -4404,6 +4410,9 @@ static void handleSettings(ButtonEvent event) {
             break;
         case SET_NORMALIZE:
             audioSetAutoNormalize(!audioAutoNormalize());
+            break;
+        case SET_ANONYMOUS:
+            storageSetAnonymous(!storageAnonymous());
             break;
         case SET_SLEEP_SCREEN: {
             sleepBare = !sleepBare;
