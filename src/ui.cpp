@@ -114,10 +114,14 @@ static const int ROW_DETECTOR = -3; // main list: ultrasound
 
 // Every row there is, in one order; which of them a screen shows, and in what
 // order, is in the two lists below. `selected` is a place in the list shown.
-enum SettingsRow { SET_GAIN, SET_NORMALIZE, SET_VARISPEED, SET_TILT, SET_ULTRASOUND, SET_SCHEDULE, SET_WEB, SET_HOTSPOT, SET_SYNC, SET_GUIDE, SET_CARD_READER, SET_USB_MIC, SET_FORMAT, SET_UPDATE, SET_RESET, SET_ADVANCED, SET_SLEEP_SCREEN, SET_ANONYMOUS, SET_ROWS };
+enum SettingsRow { SET_GAIN, SET_NORMALIZE, SET_VARISPEED, SET_TILT, SET_ULTRASOUND, SET_SCHEDULE, SET_WEB, SET_HOTSPOT, SET_SYNC, SET_GUIDE, SET_CARD_READER, SET_USB_MIC, SET_FORMAT, SET_UPDATE, SET_RESET, SET_ADVANCED, SET_SLEEP_SCREEN, SET_ANONYMOUS, SET_SPEAKER, SET_SWEEP, SET_EQTEST, SET_ROWS };
 static const SettingsRow MAIN_ROWS[] = {SET_GAIN, SET_SCHEDULE, SET_WEB, SET_HOTSPOT, SET_SYNC, SET_GUIDE, SET_ADVANCED, SET_CARD_READER, SET_USB_MIC, SET_FORMAT, SET_UPDATE, SET_RESET};
 // Advanced settings: what most people never need to change
-static const SettingsRow ADVANCED_ROWS[] = {SET_VARISPEED, SET_TILT, SET_ULTRASOUND, SET_NORMALIZE, SET_SLEEP_SCREEN, SET_ANONYMOUS};
+static const SettingsRow ADVANCED_ROWS[] = {SET_VARISPEED, SET_TILT, SET_ULTRASOUND, SET_NORMALIZE, SET_SLEEP_SCREEN, SET_ANONYMOUS, SET_SPEAKER, SET_SWEEP,
+#ifdef SPEAKER_EQ_TEST // builds for trying speaker corrections by ear (audio.h)
+                                            SET_EQTEST,
+#endif
+};
 static volatile bool settingsAdvanced = false; // the Settings screen shows the advanced rows
 static int settingsCount(bool advanced) { return advanced ? sizeof(ADVANCED_ROWS) / sizeof(ADVANCED_ROWS[0]) : sizeof(MAIN_ROWS) / sizeof(MAIN_ROWS[0]); }
 static SettingsRow settingsRowAt(bool advanced, int place) {
@@ -535,6 +539,8 @@ struct ViewState {
     uint8_t tilt[sizeof(TiltSettings)]; // as bytes: the whole view is compared byte by byte
     bool autoNormalize;
     bool anonymous;
+    int speakerMode;
+    int8_t eqTest; // -DSPEAKER_EQ_TEST: -1 off, else the correction that plays
     bool menuNormalizing; // the menu's moment is being normalized, or waits for it
     int gainNow;
     uint32_t configVersion; // categories or schedule edited on the web interface
@@ -665,6 +671,8 @@ static ViewState currentView() {
     }
     v.autoNormalize = audioAutoNormalize();
     v.anonymous = storageAnonymous();
+    v.speakerMode = audioSpeakerMode();
+    v.eqTest = audioEqTestActive() ? audioEqTestChoice() : -1;
     v.menuNormalizing = overlay == OVERLAY_MENU && audioNormalizeWaiting(menuMoment);
     v.gainNow = screen == SCREEN_USB_MIC || screen == SCREEN_DETECTOR || audioState() == AUDIO_DETECTOR ? 0 : audioMicGain(); // not shown there, and a change must not refresh the panel
     v.configVersion = configVersion();
@@ -1557,7 +1565,7 @@ static void drawCalendar(const ViewState &v) {
 // The rows' icons (icons.h), in the order of SettingsRow
 static const int ROW_ICON_SIZE = IconRowGainSize;
 static const uint8_t *const ROW_ICONS[SET_ROWS] = {IconRowGain, IconRowNormalize, IconRowVarispeed, IconRowTilt, IconRowUltrasound, IconRowSchedule, IconRowWeb, IconRowHotspot, IconRowSync,
-                                                   IconRowGuide, IconRowCardReader, IconRowUsbMic, IconRowFormat, IconRowUpdate, IconRowReset, IconRowAdvanced, IconRowSleepScreen, IconRowAnonymous};
+                                                   IconRowGuide, IconRowCardReader, IconRowUsbMic, IconRowFormat, IconRowUpdate, IconRowReset, IconRowAdvanced, IconRowSleepScreen, IconRowAnonymous, IconRowSpeaker, IconRowSweep, IconRowNormalize};
 
 static void settingsRowText(SettingsRow row, const ViewState &v, const char *&title, char *detail, size_t len,
                             bool &enabled) {
@@ -1598,6 +1606,19 @@ static void settingsRowText(SettingsRow row, const ViewState &v, const char *&ti
     case SET_SLEEP_SCREEN:
         title = "Sleep screen";
         snprintf(detail, len, v.sleepBare ? "Only the quote" : "With the name and the battery");
+        break;
+    case SET_EQTEST:
+        title = "Speaker EQ test";
+        if (v.eqTest < 0) snprintf(detail, len, "Plays music; up and down switch");
+        else snprintf(detail, len, "%d of 5: %s", v.eqTest + 1, audioEqTestName());
+        break;
+    case SET_SPEAKER:
+        title = "Speaker sound";
+        snprintf(detail, len, v.speakerMode == SPEAKER_OPTIMIZED ? "Optimized sound: evened out, more bass" : v.speakerMode == SPEAKER_PLAIN ? "No EQ: the speaker as it is" : "Performer mode: no EQ, the loudest");
+        break;
+    case SET_SWEEP:
+        title = "Speaker sweep";
+        snprintf(detail, len, "Plays %d Hz to %d kHz in %d s", SWEEP_LOW_HZ, SWEEP_HIGH_HZ / 1000, SWEEP_SECONDS);
         break;
     case SET_ANONYMOUS:
         title = "Anonymous mode";
@@ -4415,6 +4436,15 @@ static void handleSettings(ButtonEvent event) {
         case SET_ANONYMOUS:
             storageSetAnonymous(!storageAnonymous());
             break;
+        case SET_SPEAKER:
+            audioSetSpeakerMode((audioSpeakerMode() + 1) % SPEAKER_MODE_COUNT);
+            break;
+        case SET_SWEEP:
+            audioSpeakerSweep();
+            break;
+        case SET_EQTEST:
+            audioEqTest(true);
+            break;
         case SET_SLEEP_SCREEN: {
             sleepBare = !sleepBare;
             Preferences prefs;
@@ -4483,6 +4513,13 @@ static void handleSettings(ButtonEvent event) {
 static void handleEvent(ButtonEvent event);
 
 void uiHandleEvent(ButtonEvent event) {
+    if (audioEqTestActive()) { // -DSPEAKER_EQ_TEST: up and down choose the correction, anything else stops the music
+        if (event == BTN_UP) audioEqTestChoose(-1);
+        else if (event == BTN_DOWN) audioEqTestChoose(1);
+        else if (event != BTN_UP_RELEASE && event != BTN_DOWN_RELEASE) audioEqTest(false);
+        if (displayTaskHandle) xTaskNotifyGive(displayTaskHandle);
+        return;
+    }
     handleEvent(event);
     if (displayTaskHandle) xTaskNotifyGive(displayTaskHandle);
 }

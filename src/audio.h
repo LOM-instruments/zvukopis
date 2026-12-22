@@ -135,6 +135,33 @@ bool audioTiltUsed(); // since the last audioSpeedTilt(true), the tilt left its 
 void audioFormatCard();
 int audioFormatResult(); // 0 none yet, 1 done, -1 failed
 void audioSelfTest(); // speaker -> mic loopback check, results on serial
+// For measuring the speaker with a measurement microphone: one second of
+// silence, a sine sweep, one second of silence. The sweep is exponential (each
+// octave takes the same time), at an eighth of full scale (-18 dBFS), and goes to the
+// codec as it is: no moment's playback gain, nothing else in between.
+// scripts/make_sweep.py writes the same sweep as a WAV file, to compare a
+// recording of the speaker with. It has a row in Advanced settings; test
+// builds also start it with the serial key 'w'.
+static const int SWEEP_LOW_HZ = 50, SWEEP_HIGH_HZ = 47000, SWEEP_SECONDS = 10, SWEEP_PEAK = 4096;
+void audioSpeakerSweep();
+// How a moment sounds from the speaker (Advanced settings; kept in NVS as "spk"). All three play at
+// a volume the speaker's amplifier stays clean at, and behind a limiter that keeps them from clipping:
+// optimized: the speaker's uneven response is evened out, as measured in front of the screen on
+//   2026-12-22, the range it starts to play in is lifted, and harmonics of the bass below that
+//   stand in for it.
+// plain ("No EQ"): nothing done to the sound; as loud as optimized.
+// performer: nothing done to the sound, 9 dB louder, its loudest parts held back by the limiter.
+// A change counts from the next playback. The ultrasound mode's sound is not touched.
+enum SpeakerMode { SPEAKER_OPTIMIZED, SPEAKER_PLAIN, SPEAKER_PERFORMER, SPEAKER_MODE_COUNT };
+void audioSetSpeakerMode(int mode);
+int audioSpeakerMode();
+// Builds with -DSPEAKER_EQ_TEST only (a clip in measurments/eqtest-clip.raw is built in): music from
+// the speaker, with a correction to choose live, for trying corrections out by ear
+void audioEqTest(bool on);
+bool audioEqTestActive();
+int audioEqTestChoice();
+void audioEqTestChoose(int step);
+const char *audioEqTestName();
 void audioStartUsbMic(); // the mic's samples go to usbMicFeed() from now on; gain changes still apply
 // Ultrasound, live (detector.h). It runs until it is stopped, or until
 // anything else is asked of the audio: a recording, a playback, sleep. The

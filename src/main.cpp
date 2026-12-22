@@ -739,6 +739,7 @@ void loop() {
             else audioStartRecording();
             break;
         case 't': audioSelfTest(); break;
+        case 'w': audioSpeakerSweep(); break;
         case 's': uiRequestScreenshot(); break;
         case 'p': buttonsInject(BTN_POWER); break;
         case 'a': dumpNewestMoment(); break;

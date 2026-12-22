@@ -40,6 +40,8 @@ ICONS = [
     ("sliders-horizontal", 32, "IconRowAdvanced"),
     ("moon", 32, "IconRowSleepScreen"),
     ("eye-off", 32, "IconRowAnonymous"),
+    ("volume-2", 32, "IconRowSpeaker"),
+    ("activity", 32, "IconRowSweep"),
 ]
 
 # Lucide has no bat, so this one is drawn here: the left half, mirrored
