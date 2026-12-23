@@ -919,8 +919,12 @@ static void printTestLevel(const char *label, size_t frames) {
 
 static volatile bool eqWanted = false, eqStop = false; // builds with -DSPEAKER_EQ_TEST: the speaker EQ comparison (audio.h)
 static volatile int eqChoice = 0;
+#ifdef SPEAKER_EQ_TEST
+extern "C" const uint8_t eqClipStart[], eqClipEnd[];
+static float eqScale = 1;
+static bool eqRestart = false;
+#endif
 static bool eqTesting = false;
-static float eqState[3][10][2];
 static volatile bool sweepWanted = false; // the next self-test is the speaker sweep (audio.h)
 static bool sweeping = false;
 
@@ -936,7 +940,11 @@ static void startSelfTest() {
     eqTesting = eqWanted;
     eqWanted = eqStop = false;
     if (eqTesting) {
-        memset(eqState, 0, sizeof(eqState));
+        int peak = 1;
+        for (const int16_t *v = (const int16_t *)eqClipStart; v < (const int16_t *)eqClipEnd; v++) peak = max(peak, abs((int)*v));
+        eqScale = 0.94f * 32767 / peak;
+        speakerStart();
+        eqRestart = true;
         Serial.println("Speaker EQ comparison: playing");
         return;
     }
@@ -988,63 +996,43 @@ static void sweepChunk(int16_t *out, size_t frames) {
 
 // builds with -DSPEAKER_EQ_TEST: the speaker EQ comparison (audio.h)
 #ifdef SPEAKER_EQ_TEST
-#include "eqtest_coef.h"
-extern "C" const uint8_t eqClipStart[], eqClipEnd[];
-#endif
-#ifdef SPEAKER_EQ_TEST
-static inline float eqBiquad(const float *c, float *s, float v) {
-    float o = c[0] * v + s[0];
-    s[0] = c[1] * v - c[3] * o + s[1];
-    s[1] = c[2] * v - c[4] * o;
-    return o;
-}
-static void eqChunk(int16_t *out, size_t frames) {
+static void speakerUse(int choice);
+static void speakerForget();
+static void speakerProcess(int16_t *out, size_t frames);
+static const char *eqTestName(int choice);
+// The clip, raised to just under full scale as a normalized moment is, through the same code a moment plays
+// through, in the mode chosen. Once a second it prints how loud the mic hears it
+static void eqChunk(const int16_t *in, int16_t *out, size_t frames) {
     const int16_t *clip = (const int16_t *)eqClipStart;
     size_t clipSamples = (eqClipEnd - eqClipStart) / 2;
+    static double heard = 0;
+    static size_t heardFrames = 0;
+    static int heardChoice = -1;
     int choice = eqChoice;
-    static float vbState[6][2], vbEnv = 0, last = 0, now = 0;
-    static int ran = -1;
+    if (eqRestart) speakerForget();
+    eqRestart = false;
+    speakerUse(choice);
+    if (choice != heardChoice) heard = heardFrames = 0;
+    heardChoice = choice;
     for (size_t i = 0; i < frames; i++) {
         size_t frame = testFrame + i, at = (frame / 2) % clipSamples;
-        if (frame & 1) { // the filters run at the clip's 48 kHz; every second sample out lies between two of theirs
-            out[2 * i] = out[2 * i + 1] = (int16_t)constrain(lrintf(now * 32768.0f), -32768L, 32767L);
-            continue;
-        }
-        float x = clip[at] / 32768.0f;
-        // Only the chosen correction runs: all five at once are more than the audio task has time for.
-        // A switch starts it from rest, which is heard as a small tick at most
-        if (choice != ran) {
-            memset(eqState, 0, sizeof(eqState));
-            memset(vbState, 0, sizeof(vbState));
-            vbEnv = 0;
-            ran = choice;
-        }
-        float v = x;
-        int set = choice == 1 ? 0 : choice == 4 ? 2 : 1; // front, back, or front with the bass lift
-        if (choice) {
-            for (int k = 0; k < EQ_COUNT[set]; k++) v = eqBiquad(EQ_COEF[set][k], eqState[set][k], v);
-        }
-        if (choice == 3) { // virtual bass: the band the speaker can't play, bent so that it grows harmonics, and those where it can play them
-            float low = x;
-            for (int k = 0; k < 3; k++) low = eqBiquad(VB_PRE[k], vbState[k], low);
-            float size = fabsf(low);
-            vbEnv = size > vbEnv ? size : vbEnv * VB_DECAY;
-            float env = vbEnv > 1e-5f ? vbEnv : 1e-5f;
-            float bent = env * constrain(low / env / 0.3f, -1.0f, 1.0f) + size;
-            for (int k = 0; k < 3; k++) bent = eqBiquad(VB_POST[k], vbState[3 + k], bent);
-            v += VB_GAIN * bent;
-        }
-        float y[EQ_MODES];
-        y[choice] = v;
-        last = now;
-        now = y[choice] * EQ_TRIM[choice];
-        out[2 * i] = out[2 * i + 1] = (int16_t)constrain(lrintf((last + now) * 16384.0f), -32768L, 32767L);
+        float v = clip[at]; // the clip is at 48 kHz: every second sample out lies between two of its own
+        if (frame & 1) v = (v + clip[(at + 1) % clipSamples]) / 2;
+        out[2 * i] = out[2 * i + 1] = (int16_t)(v * eqScale);
+        heard += (double)in[2 * i] * in[2 * i];
     }
+    heardFrames += frames;
+    if (heardFrames >= (size_t)SAMPLE_RATE) {
+        Serial.printf("[eqtest] %s: the mic hears %.1f dBFS\n", eqTestName(choice), 10 * log10(heard / heardFrames / (32768.0 * 32768.0) + 1e-12));
+        heard = heardFrames = 0;
+    }
+    speakerProcess(out, frames);
     size_t written;
     i2s_write(I2S_NUM_0, out, frames * 4, &written, portMAX_DELAY);
     testFrame += frames;
     if (eqStop) {
         digitalWrite(PA_ENABLE_PIN, LOW);
+        speakerStop();
         eqTesting = eqStop = false;
         state = AUDIO_IDLE;
     }
@@ -1053,7 +1041,7 @@ static void eqChunk(int16_t *out, size_t frames) {
 static void selfTestChunk(const int16_t *in, int16_t *out, size_t frames) {
 #ifdef SPEAKER_EQ_TEST
     if (eqTesting) {
-        eqChunk(out, frames);
+        eqChunk(in, out, frames);
         return;
     }
 #endif
@@ -1733,31 +1721,26 @@ static void updateSpeed() {
 static volatile uint32_t playRate = SAMPLE_RATE; // the playing moment's
 
 // --- The speaker's sound (audio.h) ---
-// The optimized sound: a high-pass, since nothing below it comes out of this speaker and it only
-// takes up room; a lift where the speaker starts to play; and seven bands fitted to the response
-// measured 10 cm in front of the screen (2026-12-22), which bring 700 Hz to 16 kHz from a spread
-// of 14 dB to under 8.
+// The optimized sound: a high-pass, since nothing below it comes out of this speaker and it only takes up
+// room; a lift of 7 dB at 450 Hz, where the speaker starts to play; and seven bands fitted to the response
+// measured 10 cm in front of the screen (2026-12-22), which bring 700 Hz to 16 kHz from a spread of 14 dB to
+// under 8. The lift was chosen by ear by the user on 2026-12-23, from two rounds of candidates on music: without
+// one the corrected sound is thinner than the plain one; a wider or higher lift (550 Hz) sounded boxy and nasal,
+// and 9 dB with harmonics standing in for the bass (the release of 2026-12-23) set the speaker resonating.
 struct SpeakerBand {
     char kind; // h: high-pass, l: low-pass, p: peak or dip
     float hz, db, q;
 };
-static const SpeakerBand OPTIMIZED_BANDS[] = {{'h', 120, 0, 0.707f},     {'p', 450, 9, 0.9f},       {'p', 953, -2.1f, 4},
+static const SpeakerBand OPTIMIZED_BANDS[] = {{'h', 150, 0, 0.707f},     {'p', 450, 7, 1.2f},       {'p', 953, -2.1f, 4},
                                               {'p', 1212, -3.9f, 2.35f}, {'p', 2111, -2.4f, 4},     {'p', 3849, 3.3f, 4},
                                               {'p', 5889, 6, 2.4f},      {'p', 10636, -2.2f, 1.96f}, {'p', 16121, 6, 2.89f}};
-// Bass the speaker can't play: its band is bent so that it grows harmonics, and those that fall
-// where the speaker does play are added. The ear takes them for the bass. This part runs at a
-// quarter of the sample rate, which is plenty below 1.4 kHz and a quarter of the work.
-static const SpeakerBand BASS_IN[] = {{'h', 70, 0, 0.707f}, {'l', 280, 0, 0.707f}, {'l', 280, 0, 0.707f}};
-static const SpeakerBand BASS_OUT[] = {{'h', 350, 0, 0.707f}, {'h', 350, 0, 0.707f}, {'l', 1400, 0, 0.707f}};
-static const int OPTIMIZED_COUNT = sizeof(OPTIMIZED_BANDS) / sizeof(OPTIMIZED_BANDS[0]), BASS_RATE_DIVIDER = 4;
-static const float BASS_GAIN = 1.17f; // the harmonics some 8 dB below the bass they stand for
-// How loud each mode plays, ahead of the limiter below. The corrected sound has peaks some 7 dB higher than the
-// plain one at the same loudness: it is turned down by 3 dB and the limiter takes the rest. Plain is turned down
-// the same, so that the two compare fairly. Performer is pushed 6 dB into the limiter instead: louder, and held
-// back in its loudest parts, but never clipped
-static const float SPEAKER_GAIN[SPEAKER_MODE_COUNT] = {0.71f, 0.71f, 2.0f};
+static const int OPTIMIZED_COUNT = sizeof(OPTIMIZED_BANDS) / sizeof(OPTIMIZED_BANDS[0]);
+// How loud each mode plays, ahead of the limiter below. Plain is at full scale, which the limiter leaves alone.
+// The corrected sound has higher peaks at the same loudness and is pushed 3 dB into the limiter, performer 6 dB:
+// on dense music both then sound about 4 dB louder than plain, and the limiter takes up to 6 dB off the peaks
+static const float SPEAKER_GAIN[SPEAKER_MODE_COUNT] = {1.41f, 1.0f, 2.0f};
 static const float SPEAKER_CEILING = 0.97f, SPEAKER_RELEASE_SECONDS = 0.1f;
-// The optimized sound is some 600 processor cycles a sample, at 96 kHz: more than the 80 MHz the device runs at
+// The optimized sound is some 500 processor cycles a sample, at 96 kHz: more than the 80 MHz the device runs at
 // leaves room for (the audio task then starves the rest of its core). The processor runs at three times that while such
 // a moment plays, which draws a few milliamps more beside the speaker's own
 static const uint32_t SPEAKER_CPU_MHZ = 240;
@@ -1765,10 +1748,13 @@ static uint32_t speakerCpuBefore = 0;
 static const int SPEAKER_AHEAD = 64, SPEAKER_ATTACK = 16; // the limiter sees a peak 0.7 ms before it plays, and is down for it in time
 static volatile int speakerMode = SPEAKER_OPTIMIZED;
 static int speakerPlaying = SPEAKER_OPTIMIZED; // the mode of the playback that runs
-static float speakerCoef[OPTIMIZED_COUNT][5], bassCoef[6][5], speakerState[OPTIMIZED_COUNT][2], bassState[6][2];
-static float bassEnv = 0, bassSum = 0, bassBefore = 0, bassNow = 0, speakerHold = 1, speakerWant = 1, speakerLine[SPEAKER_AHEAD];
+static const int SPEAKER_MAX_BANDS = 10;
+static float speakerCoef[SPEAKER_MAX_BANDS][5], speakerState[SPEAKER_MAX_BANDS][2];
+static int speakerBands = OPTIMIZED_COUNT; // other than that only in the comparison of test builds
+static float speakerHold = 1, speakerWant = 1, speakerLine[SPEAKER_AHEAD];
 static uint32_t speakerFrame = 0, speakerChunks = 0, speakerMaxUs = 0, speakerHeld = 0, speakerWantFrames = 0;
 static float speakerDeepest = 1;
+static double speakerMic = 0; // test builds: how loud the mic heard the playback
 static bool speakerReady = false;
 
 static void speakerBiquad(const SpeakerBand &band, float rate, float *c) {
@@ -1793,20 +1779,16 @@ static inline float speakerFilter(const float *c, float *s, float v) {
 // At the start of a playback: the codec's volume for this mode, and the filters from rest
 static void speakerStart() {
     if (!speakerReady) {
+        speakerBands = OPTIMIZED_COUNT;
         for (int k = 0; k < OPTIMIZED_COUNT; k++) speakerBiquad(OPTIMIZED_BANDS[k], SAMPLE_RATE, speakerCoef[k]);
-        for (int k = 0; k < 3; k++) {
-            speakerBiquad(BASS_IN[k], (float)SAMPLE_RATE / BASS_RATE_DIVIDER, bassCoef[k]);
-            speakerBiquad(BASS_OUT[k], (float)SAMPLE_RATE / BASS_RATE_DIVIDER, bassCoef[3 + k]);
-        }
         speakerReady = true;
     }
     memset(speakerState, 0, sizeof(speakerState));
-    memset(bassState, 0, sizeof(bassState));
     memset(speakerLine, 0, sizeof(speakerLine));
-    bassEnv = bassSum = bassBefore = bassNow = 0;
     speakerHold = speakerWant = speakerDeepest = 1;
     speakerFrame = speakerChunks = speakerMaxUs = speakerHeld = speakerWantFrames = 0;
     speakerPlaying = speakerMode;
+    speakerMic = 0;
     speakerCpuBefore = getCpuFrequencyMhz();
     if (speakerPlaying == SPEAKER_OPTIMIZED && speakerCpuBefore < SPEAKER_CPU_MHZ) setCpuFrequencyMhz(SPEAKER_CPU_MHZ);
     es8311_voice_volume_set(codec, SPEAKER_VOLUME_MOMENTS, NULL);
@@ -1817,33 +1799,66 @@ static void speakerStop() {
     if (speakerCpuBefore && getCpuFrequencyMhz() != speakerCpuBefore) setCpuFrequencyMhz(speakerCpuBefore);
     static const char *const names[SPEAKER_MODE_COUNT] = {"optimized", "no EQ", "performer"};
     if (speakerChunks) Serial.printf("[speaker] %s: %lu us a chunk at most, limiter held %lu of %lu samples, by %.1f dB at most\n", names[speakerPlaying], (unsigned long)speakerMaxUs, (unsigned long)speakerHeld, (unsigned long)speakerFrame, 20 * log10f(1 / speakerDeepest));
+#ifdef SERIAL_TEST_COMMANDS
+    if (speakerFrame) Serial.printf("[speaker] the mic heard %.1f dBFS, mic gain %d dB, processor %lu MHz\n", 10 * log10(speakerMic / speakerFrame / (32768.0 * 32768.0) + 1e-12), gainNow, (unsigned long)getCpuFrequencyMhz());
+#endif
 }
+
+#ifdef SPEAKER_EQ_TEST
+// The comparison of test builds: candidates for the optimized sound, to switch between while music plays.
+// Each is a set of bands; "F" stands for the seven fitted ones, "f" for the same at half their gain
+struct SpeakerCandidate {
+    const char *name;
+    float liftHz, liftDb, liftQ; // a lift where the speaker starts to play
+    float dipHz, dipDb, dipQ;    // a dip above it, against a boxy, nasal sound
+    float bands;                 // how much of the fitted correction: 1, 0.5 or 0
+};
+static const SpeakerCandidate CANDIDATES[] = {{"No EQ", 0, 0, 0, 0, 0, 0, 0},
+                                             {"A: the pick of round 1", 550, 7, 0.8f, 0, 0, 0, 1},
+                                             {"B: lift at 450 Hz (Optimized)", 450, 7, 1.2f, 0, 0, 0, 1},
+                                             {"C: pick + dip at 1 kHz", 550, 7, 0.8f, 1000, -3, 1.5f, 1},
+                                             {"D: lift lower + dip at 1 kHz", 450, 7, 1.2f, 1000, -3, 1.5f, 1},
+                                             {"E: lift lower + deep dip 900 Hz", 450, 7, 1.2f, 900, -5, 1.2f, 1}};
+static const int CANDIDATE_COUNT = sizeof(CANDIDATES) / sizeof(CANDIDATES[0]);
+static int speakerUsed = -1;
+static void speakerForget() { speakerUsed = -1; }
+static const char *eqTestName(int choice) { return CANDIDATES[choice].name; }
+static int eqTestCount() { return CANDIDATE_COUNT; }
+static void speakerUse(int choice) {
+    if (choice == speakerUsed) return;
+    speakerUsed = choice;
+    const SpeakerCandidate &c = CANDIDATES[choice];
+    if (choice == 0) {
+        speakerPlaying = SPEAKER_PLAIN;
+        return;
+    }
+    if (getCpuFrequencyMhz() < SPEAKER_CPU_MHZ) setCpuFrequencyMhz(SPEAKER_CPU_MHZ);
+    int n = 0;
+    speakerBiquad({'h', 150, 0, 0.707f}, SAMPLE_RATE, speakerCoef[n++]);
+    speakerBiquad({'p', c.liftHz, c.liftDb, c.liftQ}, SAMPLE_RATE, speakerCoef[n++]);
+    if (c.dipDb != 0) speakerBiquad({'p', c.dipHz, c.dipDb, c.dipQ}, SAMPLE_RATE, speakerCoef[n++]);
+    for (int k = 2; k < OPTIMIZED_COUNT && c.bands > 0; k++) { // without the optimized sound's own high-pass and lift
+        SpeakerBand band = OPTIMIZED_BANDS[k];
+        band.db *= c.bands;
+        speakerBiquad(band, SAMPLE_RATE, speakerCoef[n++]);
+    }
+    memset(speakerState, 0, sizeof(speakerState));
+    speakerBands = n;
+    speakerPlaying = SPEAKER_OPTIMIZED;
+    speakerReady = false; // a moment played afterwards gets its own bands again
+}
+#endif
 
 // A chunk on its way to the codec (both channels carry the same sound)
 static void speakerProcess(int16_t *out, size_t frames) {
     uint32_t start = micros();
-    static const float bassDecay = expf(-1.0f / (0.05f * SAMPLE_RATE / BASS_RATE_DIVIDER)), release = 1 - expf(-1.0f / (SPEAKER_RELEASE_SECONDS * SAMPLE_RATE)), attack = 1 - expf(-1.0f / SPEAKER_ATTACK);
+    static const float release = 1 - expf(-1.0f / (SPEAKER_RELEASE_SECONDS * SAMPLE_RATE)), attack = 1 - expf(-1.0f / SPEAKER_ATTACK);
     const bool optimized = speakerPlaying == SPEAKER_OPTIMIZED;
     const float gain = SPEAKER_GAIN[speakerPlaying];
     for (size_t i = 0; i < frames; i++, speakerFrame++) {
         float x = out[2 * i] / 32768.0f, y = x;
         if (optimized) {
-            for (int k = 0; k < OPTIMIZED_COUNT; k++) y = speakerFilter(speakerCoef[k], speakerState[k], y);
-            int place = speakerFrame % BASS_RATE_DIVIDER;
-            bassSum += x;
-            if (place == BASS_RATE_DIVIDER - 1) {
-                float low = bassSum / BASS_RATE_DIVIDER;
-                bassSum = 0;
-                for (int k = 0; k < 3; k++) low = speakerFilter(bassCoef[k], bassState[k], low);
-                float size = fabsf(low);
-                bassEnv = size > bassEnv ? size : bassEnv * bassDecay;
-                float env = bassEnv > 1e-5f ? bassEnv : 1e-5f;
-                float bent = env * constrain(low / env / 0.3f, -1.0f, 1.0f) + size; // clipped at a third of its own size, and its even side added
-                for (int k = 0; k < 3; k++) bent = speakerFilter(bassCoef[3 + k], bassState[3 + k], bent);
-                bassBefore = bassNow;
-                bassNow = bent;
-            }
-            y += BASS_GAIN * (bassBefore + (bassNow - bassBefore) * ((place + 1) % BASS_RATE_DIVIDER) / BASS_RATE_DIVIDER);
+            for (int k = 0; k < speakerBands; k++) y = speakerFilter(speakerCoef[k], speakerState[k], y);
         }
         y *= gain;
         // The limiter: the sound is played 64 samples late, and what a peak on its way in needs is reached before it
@@ -1972,6 +1987,9 @@ static void audioTask(void *) {
             const Moment &moment = moments[playingIndex];
             size_t n = playbackChunk(moment, out, CHUNK_FRAMES);
             speakerProcess(out, n);
+#ifdef SERIAL_TEST_COMMANDS
+            for (size_t i = 0; i < frames; i++) speakerMic += (double)in[2 * i] * in[2 * i];
+#endif
             size_t written;
             i2s_write(I2S_NUM_0, out, n * 4, &written, portMAX_DELAY);
             if (n < CHUNK_FRAMES) {
@@ -2168,16 +2186,23 @@ void audioRecheckCard() { sendCommand(CMD_RECHECK_CARD); }
 void audioSelfTest() { sendCommand(CMD_SELF_TEST); }
 void audioEqTest(bool on) {
     if (on && !eqTesting) {
+        eqChoice = 1;
         eqWanted = true;
         sendCommand(CMD_SELF_TEST);
     } else if (!on && eqTesting) eqStop = true;
 }
 bool audioEqTestActive() { return eqTesting || eqWanted; }
 int audioEqTestChoice() { return eqChoice; }
-void audioEqTestChoose(int step) { eqChoice = (eqChoice + step + 5) % 5; }
+#ifdef SPEAKER_EQ_TEST
+static int eqTestCount();
+#else
+static int eqTestCount() { return 1; }
+#endif
+int audioEqTestCount() { return eqTestCount(); }
+void audioEqTestChoose(int step) { eqChoice = (eqChoice + step + eqTestCount()) % eqTestCount(); }
 const char *audioEqTestName() {
 #ifdef SPEAKER_EQ_TEST
-    return EQ_NAMES[eqChoice];
+    return eqTestName(eqChoice);
 #else
     return "";
 #endif

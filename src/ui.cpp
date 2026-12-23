@@ -1610,7 +1610,7 @@ static void settingsRowText(SettingsRow row, const ViewState &v, const char *&ti
     case SET_EQTEST:
         title = "Speaker EQ test";
         if (v.eqTest < 0) snprintf(detail, len, "Plays music; up and down switch");
-        else snprintf(detail, len, "%d of 5: %s", v.eqTest + 1, audioEqTestName());
+        else snprintf(detail, len, "%d of %d: %s", v.eqTest + 1, audioEqTestCount(), audioEqTestName());
         break;
     case SET_SPEAKER:
         title = "Speaker sound";

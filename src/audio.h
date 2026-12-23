@@ -147,10 +147,9 @@ void audioSpeakerSweep();
 // How a moment sounds from the speaker (Advanced settings; kept in NVS as "spk"). All three play at
 // a volume the speaker's amplifier stays clean at, and behind a limiter that keeps them from clipping:
 // optimized: the speaker's uneven response is evened out, as measured in front of the screen on
-//   2026-12-22, the range it starts to play in is lifted, and harmonics of the bass below that
-//   stand in for it.
-// plain ("No EQ"): nothing done to the sound; as loud as optimized.
-// performer: nothing done to the sound, 9 dB louder, its loudest parts held back by the limiter.
+//   2026-12-22, the range it starts to play in is lifted, and it is pushed a little into the limiter.
+// plain ("No EQ"): nothing done to the sound, its peaks at full scale.
+// performer: nothing done to the sound, pushed 6 dB into the limiter.
 // A change counts from the next playback. The ultrasound mode's sound is not touched.
 enum SpeakerMode { SPEAKER_OPTIMIZED, SPEAKER_PLAIN, SPEAKER_PERFORMER, SPEAKER_MODE_COUNT };
 void audioSetSpeakerMode(int mode);
@@ -162,6 +161,7 @@ bool audioEqTestActive();
 int audioEqTestChoice();
 void audioEqTestChoose(int step);
 const char *audioEqTestName();
+int audioEqTestCount();
 void audioStartUsbMic(); // the mic's samples go to usbMicFeed() from now on; gain changes still apply
 // Ultrasound, live (detector.h). It runs until it is stopped, or until
 // anything else is asked of the audio: a recording, a playback, sleep. The
