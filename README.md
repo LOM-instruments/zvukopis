@@ -10,8 +10,8 @@ web flasher (install the firmware from the browser, no tools needed), the
 build guide with the case files, the user guide and the specification.
 
 > **Warning: experimental firmware.** The idea and concept are
-> [Jonáš Gruska](https://lom.audio)'s; the programming was done by Claude
-> (Anthropic's AI) in conversation with him. The code was tested on the device
+> [Jonáš Gruska](https://lom.audio)'s; the programming was done by an LLM
+> in conversation with him. The code was tested on the device
 > as it went and never audited. It may lose a recording, drain the battery or
 > fail in a way nobody has seen yet. It comes with no warranty of any kind; see
 > the licence.
@@ -186,7 +186,7 @@ licences, listed below and, with their texts, in `THIRD-PARTY.md`.
 ## Credits
 
 - Idea and concept: Jonáš Gruska ([LOM](https://lom.audio)).
-- Programming: Claude, Anthropic's AI, working with him in Claude Code.
+- Programming: an LLM, working with him.
 - Fonts: [Atkinson Hyperlegible Next and Mono](https://www.brailleinstitute.org/freefont/)
   by the Braille Institute of America, rendered to bitmaps unaltered.
 - Sleep-screen quotes: Pauline Oliveros.
