@@ -178,6 +178,12 @@ For development, `src/wifi_config.example.h` can be copied to
 - `docs/` the web flasher, served by GitHub Pages; `docs/case/` the case,
   an STL and an exploded view per version.
 
+## Problems and ideas
+
+If something does not work, or you miss a feature, [report a problem or suggest a feature](https://github.com/LOM-instruments/zvukopis/issues/new/choose) here on GitHub. Please say which firmware version you have; *Firmware update* in Settings shows it.
+
+**Neither Jonáš Gruska nor LOM gives any guarantee for this project: you use it at your own responsibility.** We read every request, but we do not promise to fix every problem or to build every feature that is asked for.
+
 ## Licence
 
 MIT, see `LICENSE`. The third-party parts under `lib/` keep their own

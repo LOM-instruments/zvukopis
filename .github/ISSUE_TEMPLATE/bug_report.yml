@@ -5,6 +5,8 @@ body:
   - type: markdown
     attributes:
       value: |
+        **Please note:** Zvukopis is an experimental, open-source project. Neither Jonáš Gruska nor LOM gives any guarantee for this project: you use it at your own responsibility. We read every report, but we do not promise a fix.
+
         Thank you for taking the time. Before you write, please look at the Troubleshooting section at the end of the [user guide](https://zvukopis.lom.audio/guide.html): the most common problems are answered there.
   - type: input
     id: version

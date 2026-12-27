@@ -191,6 +191,7 @@ Hold the side switch in, or press the Settings button again, to leave.
 - **The whole screen flashes black and white.** That is the e-paper cleaning itself, see "The main screen". It is normal.
 - **The screen is slow in the cold.** Under about ten degrees Celsius a full change of the screen takes five seconds and more, and near freezing it may lag far behind. Recording carries on regardless, so give it time before pressing again. Also keep the screen out of direct sun and hot cars: the panel is made for temperatures up to 50 degrees Celsius.
 - **The screen is broken.** The screen can be replaced. Waveshare and its distributors sell it as a separate part, under the code 31738.
+- **Something else is wrong, or something is missing.** Tell us at github.com/LOM-instruments/zvukopis/issues, where you can report a problem or suggest a feature. Please say which firmware version you have; *Firmware update* in Settings shows it. Neither Jonáš Gruska nor LOM gives any guarantee for this project: you use it at your own responsibility. We read every request, but we do not promise to build every feature that is asked for.
 
 ---
 

@@ -2,6 +2,10 @@ name: Suggest a feature
 description: Something you would like Zvukopis to do.
 labels: ["enhancement"]
 body:
+  - type: markdown
+    attributes:
+      value: |
+        **Please note:** Zvukopis is an experimental, open-source project. Neither Jonáš Gruska nor LOM gives any guarantee for this project: you use it at your own responsibility. We read every suggestion, but we do not promise to build every feature that is asked for.
   - type: textarea
     id: want
     attributes:
