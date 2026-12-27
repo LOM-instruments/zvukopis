@@ -1,0 +1,63 @@
+name: Report a problem
+description: Something does not work as the user guide says, or the device misbehaves.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for taking the time. Before you write, please look at the Troubleshooting section at the end of the [user guide](https://zvukopis.lom.audio/guide.html): the most common problems are answered there.
+  - type: input
+    id: version
+    attributes:
+      label: Firmware version
+      description: "Settings > Firmware update shows it. It looks like 2026-12-23-f03825b."
+      placeholder: "2026-12-23-f03825b"
+    validations:
+      required: true
+  - type: textarea
+    id: happened
+    attributes:
+      label: What happened?
+      description: What you saw or heard, and what you expected instead.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: How to make it happen again
+      description: The steps that lead to the problem, one per line. If it happened only once, say so.
+      placeholder: |
+        1. Open Settings
+        2. Choose ...
+        3. ...
+    validations:
+      required: true
+  - type: dropdown
+    id: card
+    attributes:
+      label: SD card
+      options:
+        - No card in the device
+        - 32 GB or smaller
+        - Larger than 32 GB
+        - I don't know
+    validations:
+      required: true
+  - type: dropdown
+    id: power
+    attributes:
+      label: Power
+      options:
+        - On battery
+        - USB cable plugged in
+        - Both, it makes no difference
+        - I don't know
+    validations:
+      required: true
+  - type: textarea
+    id: more
+    attributes:
+      label: Anything else
+      description: A photo of the screen helps a lot. If a recording is part of the problem, you can attach the WAV file in a ZIP, but only if you are happy for it to be public.
+    validations:
+      required: false

@@ -1,0 +1,25 @@
+name: Suggest a feature
+description: Something you would like Zvukopis to do.
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: want
+    attributes:
+      label: What would you like to do?
+      description: Describe the situation, not only the feature. "I record birds at dawn and want to ..." tells more than "add a timer".
+    validations:
+      required: true
+  - type: textarea
+    id: now
+    attributes:
+      label: What do you do now instead?
+      description: How you get by today, or why you can't.
+    validations:
+      required: false
+  - type: textarea
+    id: more
+    attributes:
+      label: Anything else
+      description: Sketches, examples from other recorders, links.
+    validations:
+      required: false
